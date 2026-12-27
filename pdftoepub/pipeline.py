@@ -5,12 +5,16 @@ removal, Turkish linguistic cleaning & dehyphenation, selective local AI repair,
 image/media extraction, chapter segmentation, and EPUB/AZW3 generation.
 """
 
+import io
 import os
 import re
 import time
+import hashlib
 import shutil
 import tempfile
-from typing import Optional, Callable, Dict, Any, List, Set
+from collections import defaultdict
+from typing import Optional, Callable, Dict, Any, List, Set, Tuple
+from PIL import Image
 import pymupdf as fitz
 
 from .analyzer import PDFAnalyzer, PageType
@@ -68,6 +72,127 @@ def _is_chapter_header_or_noise(p: str, title: str) -> bool:
     if len(p_stripped) <= 25 and not re.search(r'[\.!\?…]$', p_stripped):
         return True
     return False
+
+
+def _compute_dhash(img_bytes: bytes) -> Optional[int]:
+    """Computes a fast 64-bit perceptual difference hash (dHash) for watermark/ornament deduplication."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            gray = im.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+            px = list(gray.get_flattened_data()) if hasattr(gray, "get_flattened_data") else list(gray.getdata())
+            bits = 0
+            for r in range(8):
+                row_off = r * 9
+                for c in range(8):
+                    bits = (bits << 1) | (1 if px[row_off + c] > px[row_off + c + 1] else 0)
+            return bits
+    except Exception:
+        return None
+
+
+def _detect_excluded_image_xrefs(doc) -> Set[int]:
+    """
+    Scans the PDF once to identify repeating watermarks, scanner stamps, publisher logos,
+    and repeated chapter ornaments using:
+      1. Exact xref reuse across >= 2 pages (e.g. corner watermark stamped on 310 pages)
+      2. Exact SHA-256 content hash reuse across >= 2 pages
+      3. Perceptual dHash clustering (Hamming distance <= 10 across >= 2 pages, catching
+         re-encoded stamps like 'sweet witch' or scanned chapter ornaments like syringes)
+      4. Repeated identical normalized layout slot (same small/medium box on >= 3 pages)
+    """
+    excluded: Set[int] = set()
+    xref_pages: Dict[int, Set[int]] = defaultdict(set)
+    xref_meta: Dict[int, Tuple[str, Optional[int], bool]] = {}  # xref -> (sha256, dhash, is_full_page)
+    slot_xrefs: Dict[Tuple[int, int, int, int], Set[Tuple[int, int]]] = defaultdict(set)  # slot -> {(page_idx, xref)}
+
+    for page_idx in range(len(doc)):
+        page = doc[page_idx]
+        pw = float(page.rect.width) or 600.0
+        ph = float(page.rect.height) or 800.0
+        page_area = pw * ph
+
+        for img_item in page.get_images():
+            xref = img_item[0]
+            xref_pages[xref].add(page_idx)
+
+            try:
+                rects = page.get_image_rects(xref)
+            except Exception:
+                rects = []
+
+            is_full = bool(rects and any(r.width >= pw * 0.78 and r.height >= ph * 0.78 for r in rects))
+
+            if rects and not is_full:
+                r = rects[0]
+                area_ratio = (max(0.0, r.width) * max(0.0, r.height)) / page_area
+                if area_ratio < 0.22:
+                    slot = (
+                        round((r.x0 / pw) * 10),
+                        round((r.y0 / ph) * 10),
+                        round((r.x1 / pw) * 10),
+                        round((r.y1 / ph) * 10),
+                    )
+                    slot_xrefs[slot].add((page_idx, xref))
+
+            if xref not in xref_meta:
+                try:
+                    base = doc.extract_image(xref)
+                    w = base.get("width", 0)
+                    h = base.get("height", 0)
+                    if w <= 80 or h <= 80:
+                        xref_meta[xref] = ("", None, is_full)
+                    else:
+                        raw = base["image"]
+                        sha = hashlib.sha256(raw).hexdigest()
+                        dh = None if is_full else _compute_dhash(raw)
+                        xref_meta[xref] = (sha, dh, is_full)
+                except Exception:
+                    xref_meta[xref] = ("", None, is_full)
+            elif is_full and not xref_meta[xref][2]:
+                sha, dh, _ = xref_meta[xref]
+                xref_meta[xref] = (sha, dh, True)
+
+    # Rule 1: Exact xref appearing on >= 2 pages
+    for xref, pages in xref_pages.items():
+        if len(pages) >= 2:
+            excluded.add(xref)
+
+    # Rule 2: Identical SHA-256 bytes appearing across >= 2 distinct pages
+    sha_pages: Dict[str, Set[int]] = defaultdict(set)
+    sha_xrefs: Dict[str, Set[int]] = defaultdict(set)
+    for xref, (sha, _, is_full) in xref_meta.items():
+        if sha and not is_full:
+            sha_pages[sha].update(xref_pages[xref])
+            sha_xrefs[sha].add(xref)
+    for sha, pages in sha_pages.items():
+        if len(pages) >= 2:
+            excluded.update(sha_xrefs[sha])
+
+    # Rule 3: Repeated identical small/medium layout slot across >= 3 pages (e.g. chapter-header ornaments)
+    for slot, pairs in slot_xrefs.items():
+        distinct_pages = {p for p, _ in pairs}
+        if len(distinct_pages) >= 3:
+            for _, xref in pairs:
+                excluded.add(xref)
+
+    # Rule 4: Perceptual dHash clustering for non-full-page images (Hamming <= 10 across >= 2 pages)
+    dhash_items = [
+        (xref, dh, xref_pages[xref])
+        for xref, (_, dh, is_full) in xref_meta.items()
+        if dh is not None and not is_full
+    ]
+    n_items = len(dhash_items)
+    if 2 <= n_items <= 400:
+        for i in range(n_items):
+            x_i, dh_i, p_i = dhash_items[i]
+            for j in range(i + 1, n_items):
+                x_j, dh_j, p_j = dhash_items[j]
+                if (dh_i ^ dh_j).bit_count() <= 10:
+                    if len(p_i | p_j) >= 2:
+                        excluded.add(x_i)
+                        excluded.add(x_j)
+
+    return excluded
 
 
 class ConversionPipeline:
@@ -192,6 +317,16 @@ class ConversionPipeline:
         # Decide which pages will undergo OCR
         ocr_page_indices: List[int] = []
         for p_info in analysis.pages:
+            # Page 1 pure graphical cover (no text, full-page image) is already used as the EPUB cover;
+            # skip OCRing cover artwork in multi-page books so garbled cover-logo OCR doesn't pollute chapter 1.
+            if (
+                self.ocr_mode == "auto"
+                and total_pages >= 6
+                and p_info.page_number == 1
+                and p_info.has_full_page_image
+                and p_info.char_count == 0
+            ):
+                continue
             if self.ocr_mode == "force":
                 if p_info.page_type != PageType.BLANK:
                     ocr_page_indices.append(p_info.page_number - 1)
@@ -230,19 +365,47 @@ class ConversionPipeline:
             print(f"[Structure] İçindekiler tablosundan {len(printed_toc)} bölüm algılandı.")
 
         try:
-            # Step 2: Extract Cover Image from Page 1
+            # Pre-scan document images once to detect repeating watermarks, scanner logos & chapter ornaments
+            excluded_image_xrefs = _detect_excluded_image_xrefs(doc)
+            if excluded_image_xrefs:
+                print(f"[Media] {len(excluded_image_xrefs)} tekrarlı filigran/logo/süsleme görseli filtrelendi.")
+
+            # Step 2: Extract Clean Cover Image from Page 1
             if total_pages > 0:
                 first_page = doc[0]
+                fp_w = float(first_page.rect.width) or 600.0
+                fp_h = float(first_page.rect.height) or 800.0
                 first_images = first_page.get_images()
-                if first_images and len(first_images) == 1:
-                    xref = first_images[0][0]
-                    base_image = doc.extract_image(xref)
-                    media_mgr.save_optimized_image(
+
+                # Prefer a clean full-page cover image directly (bypasses overlaid scanner watermarks!)
+                cover_xref = None
+                for img_item in first_images:
+                    x = img_item[0]
+                    if x in excluded_image_xrefs:
+                        continue
+                    try:
+                        rects = first_page.get_image_rects(x)
+                        if rects and any(r.width >= fp_w * 0.80 and r.height >= fp_h * 0.80 for r in rects):
+                            cover_xref = x
+                            break
+                    except Exception:
+                        pass
+
+                if cover_xref is None and len(first_images) == 1 and first_images[0][0] not in excluded_image_xrefs:
+                    cover_xref = first_images[0][0]
+
+                if cover_xref is not None:
+                    base_image = doc.extract_image(cover_xref)
+                    saved_cover = media_mgr.save_optimized_image(
                         base_image["image"],
-                        f"cover.{base_image['ext']}",
-                        quality=92,
+                        "cover.jpg",
+                        quality=90,
+                        is_cover=True,
                     )
-                    media_mgr.cover_path = os.path.join(media_mgr.images_dir, f"cover.{base_image['ext']}")
+                    if saved_cover:
+                        media_mgr.cover_path = saved_cover
+                    else:
+                        media_mgr.render_page_as_cover(first_page, dpi=200)
                 else:
                     media_mgr.render_page_as_cover(first_page, dpi=200)
 
@@ -324,17 +487,37 @@ class ConversionPipeline:
                     heading_cands = set(p_info.heading_candidates)
                     trust_breaks = True
 
-                # Extract genuine embedded illustrations ONLY (NEVER embed full-page background scans!)
+                # Extract genuine embedded illustrations ONLY (NEVER embed scans, watermarks, stamps, or ornaments!)
                 page_image_blocks = []
                 if i > 0 and not do_ocr and not p_info.has_full_page_image:
-                    page_w = float(page.rect.width)
-                    page_h = float(page.rect.height)
+                    page_w = float(page.rect.width) or 600.0
+                    page_h = float(page.rect.height) or 800.0
+                    page_area = page_w * page_h
+                    seen_page_xrefs: Set[int] = set()
                     for img_idx, img_item in enumerate(page.get_images()):
                         xref = img_item[0]
+                        if xref in excluded_image_xrefs or xref in seen_page_xrefs:
+                            continue
+                        seen_page_xrefs.add(xref)
                         try:
                             rects = page.get_image_rects(xref)
-                            if rects and any(r.width >= page_w * 0.78 and r.height >= page_h * 0.78 for r in rects):
-                                continue
+                            if rects:
+                                if any(r.width >= page_w * 0.78 and r.height >= page_h * 0.78 for r in rects):
+                                    continue
+                                r = rects[0]
+                                area_ratio = (max(0.0, r.width) * max(0.0, r.height)) / page_area
+                                # Skip tiny icons/ornaments (<15% width or <8% height)
+                                if r.width < page_w * 0.15 or r.height < page_h * 0.08:
+                                    continue
+                                # Skip small corner/margin watermark stamps
+                                if area_ratio < 0.08 and (
+                                    r.y1 <= page_h * 0.16 or r.y0 >= page_h * 0.84 or r.x0 >= page_w * 0.72
+                                ):
+                                    continue
+                                # Skip thin decorative horizontal/vertical banners & publisher rules
+                                aspect = max(r.width, 1.0) / max(r.height, 1.0)
+                                if (aspect >= 4.2 or aspect <= 0.24) and r.height < page_h * 0.12:
+                                    continue
 
                             base_img = doc.extract_image(xref)
                             img_w = base_img.get("width", 0)

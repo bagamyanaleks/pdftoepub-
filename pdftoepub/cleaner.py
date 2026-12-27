@@ -482,7 +482,9 @@ _RAW_OCR_REPLACEMENTS: List[Tuple[str, str]] = [
     (rf"\(6\s*(?=[0-9{_TR_U}])", '"'),
     (rf"(?<=\s)c(?=[{_TR_U}][{_TR_L}]+[\?!])", '"'),
 
-    # Clean punctuation spacing
+    # Clean punctuation spacing & stray middle dots glued to punctuation
+    (r"(?<=[\.\?!,;:])[·•]+", ""),
+    (r"[·•]+(?=[\.\?!,;:])", ""),
     (r"\s*([,;:\.!?])", r"\1"),
     (r"([,;:])([^\s\d\"'\)—])", r"\1 \2"),
     (r'([\.!\?,;])"(?=[' + _TR_A + '])', r'\1" '),
@@ -564,7 +566,7 @@ _RE_DEHYPH_WS = re.compile(rf"([{_TR_A}]+)[ \t]*[-\xad\u2010\u2011·•][ \t]+([
 _RE_DEHYPH_WS_CAPS = re.compile(rf"([{_TR_U}]{{2,}})[ \t]*[-\xad\u2010\u2011·•][ \t]+([{_TR_U}]{{2,}})")
 
 # Split word healing regexes
-_RE_APOS_SPACE_1 = re.compile(rf"(?<=[{_TR_A}])[ \t]*['’][ \t]*([{_TR_A}]+)")
+_RE_APOS_SPACE_1 = re.compile(rf"(?<=[{_TR_A}0-9])[ \t]*['’][ \t]*([{_TR_A}]+)")
 _RE_APOS_SPACE_2 = re.compile(rf"\b(['’])[ \t]*([{_TR_A}]+)")
 _RE_BROKEN_HYPHEN_WS = re.compile(rf"(?<=[{_TR_A}])[ \t]*[-\xad\u2010\u2011·•][ \t]+([{_TR_L}]+)")
 _RE_SINGLE_LETTER_RUN = re.compile(rf"\b[{_TR_A}](?:[ \t]+[{_TR_A}]){{2,}}\b")
@@ -1056,16 +1058,20 @@ class TextCleaner:
         """
         Detects footnotes located at the bottom of a page, strips them from the body text lines,
         cleans them linguistically, and returns (body_text_without_footnotes, cleaned_footnotes).
+        Supports bracketed markers '(*)', Spanish/glossary definitions, and Turkish translator
+        asterisk footnotes ('* ... (ç.n.)', '* ... (y.n.)', '* Term: ...') with optional '---' rule.
         """
         if not raw_text:
             return "", []
 
         lines = raw_text.split("\n")
         footnote_pattern = re.compile(
-            r"^(?:[\(\<\[][\s•\*~·\d\w\?O]{1,5}[\)\>\]]|,?\s*\.{2,}\s*>)\s*(?:[A-Za-zçğıöşüA-ZÇĞİÖŞÜ\s']{1,25}:|[A-Za-zçğıöşüA-ZÇĞİÖŞÜ]{2,})|"
+            r"^(?:[\(\<\[][\s•\*~·\d\w\?O]{1,5}[\)\>\]]|,?\s*\.{2,}\s*>)\s*(?:[A-Za-zçğıöşüÇĞİÖŞÜ\s']{1,25}:|[A-Za-zçğıöşüÇĞİÖŞÜ]{2,})|"
+            r"^\*\s*(?![\*\s]*$)(?:[A-Za-zçğıöşüÇĞİÖŞÜ0-9][^\*]{3,}(?:\((?:ç\.?\s*n\.?|y\.?\s*n\.?|ed\.?\s*n\.?)\)|:)|[A-ZÇĞİÖŞÜ][^\*]{5,}\.)|"
             r"^(?:Vecindad|Pulqueria|Pulque|Taco|Talı|Compadre|Compadrazgo|Avocado|Tortilla|Chinito|Chino|Novia|Novio|Caramba|Madre|Hombre|Tequila|Baro|Mañanitas)\s*:",
             re.IGNORECASE
         )
+        divider_pattern = re.compile(r"^[-–—_·•]{4,}$")
 
         footnote_start_idx = -1
         start_search = max(0, len(lines) - 14)
@@ -1080,7 +1086,20 @@ class TextCleaner:
         if footnote_start_idx == -1:
             return raw_text, []
 
-        body_lines = lines[:footnote_start_idx]
+        # Strip any horizontal rule separator (e.g. '----------') immediately above the footnote
+        body_end_idx = footnote_start_idx
+        while body_end_idx > 0 and (
+            not lines[body_end_idx - 1].strip() or divider_pattern.match(lines[body_end_idx - 1].strip())
+        ):
+            if divider_pattern.match(lines[body_end_idx - 1].strip()):
+                body_end_idx -= 1
+                break
+            body_end_idx -= 1
+        else:
+            # No divider found; keep original split point
+            body_end_idx = footnote_start_idx
+
+        body_lines = lines[:body_end_idx]
         fn_lines_raw = lines[footnote_start_idx:]
 
         clean_fn = []
@@ -1088,7 +1107,7 @@ class TextCleaner:
 
         for l in fn_lines_raw:
             s = l.strip()
-            if not s:
+            if not s or divider_pattern.match(s):
                 continue
             if self.is_likely_page_number(s):
                 continue
@@ -1096,7 +1115,7 @@ class TextCleaner:
                 if current_fn:
                     clean_fn.append(" ".join(current_fn))
                     current_fn = []
-                s_clean = re.sub(r"^(?:[\(\<\[][\s•\*~·\d\w\?O]{1,5}[\)\>\]]|,?\s*\.{2,}\s*>)\s*", "", s)
+                s_clean = re.sub(r"^(?:[\(\<\[][\s•\*~·\d\w\?O]{1,5}[\)\>\]]|,?\s*\.{2,}\s*>|\*)\s*", "", s)
                 current_fn.append(s_clean)
             else:
                 current_fn.append(s)

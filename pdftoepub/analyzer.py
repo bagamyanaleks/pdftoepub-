@@ -314,17 +314,26 @@ class PDFAnalyzer:
             image_list = page.get_images()
             image_count = len(image_list)
 
-            # Check if this page contains a full-page scan image (>= 75% width and >= 75% height)
+            # Check image coverage: full-page scan (>=75% W & H) vs tiny corner watermark
             has_full_page_image = False
+            max_image_area_ratio = 0.0
+            page_area = max(page_w * page_h, 1.0)
             if image_list:
                 for img_item in image_list:
                     try:
                         rects = page.get_image_rects(img_item[0])
-                        if any(r.width >= page_w * 0.75 and r.height >= page_h * 0.75 for r in rects):
-                            has_full_page_image = True
-                            break
+                        if rects:
+                            for r in rects:
+                                if r.width >= page_w * 0.75 and r.height >= page_h * 0.75:
+                                    has_full_page_image = True
+                                ratio = (max(0.0, r.width) * max(0.0, r.height)) / page_area
+                                if ratio > max_image_area_ratio:
+                                    max_image_area_ratio = ratio
+                        else:
+                            # Conservatively assume an XObject image without bbox may be a real scan
+                            max_image_area_ratio = max(max_image_area_ratio, 0.5)
                     except Exception:
-                        pass
+                        max_image_area_ratio = max(max_image_area_ratio, 0.5)
             if has_full_page_image:
                 full_scan_pages += 1
 
@@ -335,10 +344,14 @@ class PDFAnalyzer:
             corr_score, corr_signals = compute_text_corruption_score(clean_text, char_count)
 
             # Page-level classification
-            if char_count == 0 and image_count == 0:
+            if char_count == 0 and max_image_area_ratio < 0.08:
+                # Truly blank page (or blank page containing only a tiny corner watermark stamp)
                 p_type = PageType.BLANK
-            elif char_count < self.min_char_threshold:
+            elif char_count < self.min_char_threshold and max_image_area_ratio >= 0.08:
                 p_type = PageType.SCANNED_OCR_REQUIRED
+            elif char_count < self.min_char_threshold:
+                # Short digital page (e.g. dedication / epigraph / divider) with no scannable image
+                p_type = PageType.DIGITAL_TEXT
             elif unprintable_ratio >= self.corruption_threshold or corr_signals >= 4:
                 p_type = PageType.CORRUPTED_OCR_REQUIRED
                 if has_full_page_image:

@@ -11,18 +11,37 @@ from .cleaner import turkish_lower
 
 
 CHAPTER_PATTERNS = [
-    # BÖLÜM 1, 1. BÖLÜM, BİRİNCİ BÖLÜM
-    r"^(?:(?:bölüm|kısım|fasıl)\s+\d+|(?:bölüm|kısım)\s+[ivxlcdm]+|\d+\.\s*(?:bölüm|kısım)|(?:birinci|ikinci|üçüncü|dördüncü|beşinci|altıncı|yedinci|sekizinci|dokuzuncu|onuncu)\s+(?:bölüm|kısım))$",
+    # BÖLÜM 1, 1. BÖLÜM, BİRİNCİ BÖLÜM .. DOKSAN DOKUZUNCU BÖLÜM (matched against turkish_lower)
+    r"^(?:(?:bölüm|kısım|fasıl)\s+\d+|(?:bölüm|kısım)\s+[ivxlcdm]+|\d+\.\s*(?:bölüm|kısım)|(?:(?:on|yirmi|otuz|kırk|elli|altmış|yetmiş|seksen|doksan)\s+)?(?:birinci|ikinci|üçüncü|dördüncü|beşinci|altıncı|yedinci|sekizinci|dokuzuncu|onuncu|yirminci|otuzuncu|kırkıncı|ellinci|altmışıncı|yetmişinci|sekseninci|doksanıncı)\s+(?:bölüm|kısım))$",
     # Common Turkish book structural sections
     r"^(?:giriş|önsöz|ön\s*söz|sonsöz|son\s*söz|epilog|prolog|ithaf|teşekkür|teşekkürler|başlangıç|sonuç|kaynakça|içindekiler|yazar\s+hakkında|ek|notlar)$",
     # Numbered chapter heading like "1. Yolculuk" or "1 - Başlangıç"
-    r"^\d{1,3}\s*[\.\-–—]\s*[A-ZÇĞİÖŞÜa-zçğıöşüâîû\s]{3,40}$",
+    r"^\d{1,3}\s*[\.\-–—]\s*[a-zçğıöşüâîû\s]{3,40}$",
 ]
 
-COMPILED_CHAPTER_REGEX = [re.compile(p, re.IGNORECASE) for p in CHAPTER_PATTERNS]
+COMPILED_CHAPTER_REGEX = [re.compile(p) for p in CHAPTER_PATTERNS]
 # Roman numeral headings must be STRICTLY uppercase (case-insensitive would match 'ic', 'di', 'mi', 'li'!)
 _ROMAN_HEADING_RE = re.compile(r"^[IVXLCDM]{1,6}$")
 _BARE_NUMBER_RE = re.compile(r"^\d{1,3}$")
+
+# Scanner / camera / file / per-page bookmark junk patterns (e.g. 'IMG_20200930_0003_1L', 'Boş Sayfa', 'Page 1')
+_JUNK_OUTLINE_PATTERNS = [
+    re.compile(r"^(?:img|dsc|scan|photo|pic|image|page|sayfa|pg|slide|doc|file|untitled|tarama)[_\-\s]*\d+", re.IGNORECASE),
+    re.compile(r"\.(?:jpe?g|png|tiff?|bmp|gif|webp|pdf)$", re.IGNORECASE),
+    re.compile(r"[_-]\d+[lr]$", re.IGNORECASE),
+    re.compile(r"^(?:boş\s*sayfa|bos\s*sayfa|blank\s*page|empty\s*page|kapak|arka\s*kapak|cover\s*\d*)$", re.IGNORECASE),
+]
+
+
+def is_junk_outline_title(title: str) -> bool:
+    """Returns True if a PDF bookmark title is a scanner/file/per-page artifact rather than a chapter title."""
+    t = title.strip()
+    if not t:
+        return True
+    for pat in _JUNK_OUTLINE_PATTERNS:
+        if pat.search(t):
+            return True
+    return False
 
 
 @dataclass
@@ -138,9 +157,11 @@ class StructureDetector:
             if len(bp) >= 4 and bp in lower_compact:
                 return False
 
-        # Check explicit chapter regex patterns (Bölüm 1, Birinci Kısım, Önsöz, Teşekkür)
+        # Check explicit chapter regex patterns against Turkish-aware lowercase
+        # (Python's re.IGNORECASE fails on Turkish 'İ' -> 'i\u0307', breaking 'İkinci Bölüm' / 'On İkinci Bölüm'!)
+        cleaned_tr_lower = turkish_lower(cleaned)
         for regex in COMPILED_CHAPTER_REGEX:
-            if regex.match(cleaned):
+            if regex.match(cleaned_tr_lower):
                 return True
 
         # Strictly uppercase Roman numerals (I, II, III, IV...) when >=2 chars or confirmed as heading
@@ -165,19 +186,58 @@ class StructureDetector:
         return False
 
     def extract_pdf_outline(self, doc) -> Dict[int, str]:
-        """Extracts native PDF bookmarks / outline (doc.get_toc()) if present."""
+        """
+        Extracts native PDF bookmarks / outline (doc.get_toc()) ONLY if it represents
+        genuine book chapters rather than scanner-generated per-page filenames
+        (e.g. 'IMG_20200930_0003_1L', 'Page 1', 'Boş Sayfa').
+        """
         toc_map: Dict[int, str] = {}
         try:
             raw_toc = doc.get_toc()
             if not raw_toc:
                 return toc_map
+
+            total_pages = len(doc)
+            candidates = []
             for level, title, page_num in raw_toc:
-                if level <= 2 and title and 1 <= page_num <= len(doc):
+                if level <= 2 and title and 1 <= page_num <= total_pages:
                     clean_t = title.strip()
-                    if clean_t and page_num not in toc_map:
-                        toc_map[page_num] = clean_t
+                    if clean_t:
+                        candidates.append((clean_t, page_num))
+
+            if not candidates:
+                return toc_map
+
+            # Reject scanner/per-page junk outlines:
+            # 1) >= 25% of entries look like scanner filenames / 'Boş Sayfa' / 'Page N'
+            junk_count = sum(1 for t, _ in candidates if is_junk_outline_title(t))
+            if (junk_count / len(candidates)) >= 0.25:
+                return {}
+
+            # 2) Outline has > 20 entries and > 60% are bare numbers matching their own page numbers
+            if len(candidates) > 20:
+                bare_page_matches = sum(
+                    1 for t, pn in candidates if _BARE_NUMBER_RE.match(t) and abs(int(t) - pn) <= 10
+                )
+                if (bare_page_matches / len(candidates)) >= 0.60:
+                    return {}
+
+            # Filter out individual stray junk bookmarks (e.g. a lone 'Boş Sayfa' or 'Kapak')
+            for clean_t, page_num in candidates:
+                if is_junk_outline_title(clean_t):
+                    continue
+                if page_num not in toc_map:
+                    toc_map[page_num] = clean_t
+
+            # 3) A real book with 20+ pages never starts a new chapter on > 45% of its pages
+            if total_pages >= 20 and len(toc_map) > total_pages * 0.45:
+                return {}
+
+            # 4) Reject outlines where almost every bookmark has the exact same title
+            if len(toc_map) >= 4 and len(set(turkish_lower(v) for v in toc_map.values())) <= 2:
+                return {}
         except Exception:
-            pass
+            return {}
         return toc_map
 
     def extract_printed_toc(self, doc) -> Dict[int, str]:

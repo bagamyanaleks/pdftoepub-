@@ -143,6 +143,65 @@ class TestTextCleaner(unittest.TestCase):
         self.assertTrue(self.cleaner.is_likely_header_footer("Test Gerrltsen"))
         self.assertFalse(self.cleaner.is_likely_header_footer("Ateşin şarkısı odada yankılanmaya başladı."))
 
+    def test_turkish_asterisk_footnotes_and_apostrophe_digits(self):
+        raw = (
+            "Yerel bıçak ve silah kulübünün kı-\n"
+            "----------\n"
+            "*Kimliği belirsiz kadın. (ç.n.)\n"
+            "7"
+        )
+        body, fns = self.cleaner.extract_page_footnotes(raw)
+        self.assertEqual(body.strip(), "Yerel bıçak ve silah kulübünün kı-")
+        self.assertEqual(fns, ["Kimliği belirsiz kadın. (ç.n.)"])
+
+        raw2 = "Metin satırı.\n* İlk kez 1957 'de gösterime giren bir film. (ç.n.)\n76"
+        body2, fns2 = self.cleaner.extract_page_footnotes(raw2)
+        self.assertEqual(body2.strip(), "Metin satırı.")
+        self.assertEqual(fns2, ["İlk kez 1957'de gösterime giren bir film. (ç.n.)"])
+
+    def test_turkish_ordinal_chapters_and_junk_outline_rejection(self):
+        from pdftoepub.structure import StructureDetector, is_junk_outline_title
+
+        sd = StructureDetector()
+        # Turkish 'İ' and ordinals > 10
+        for heading in [
+            "Birinci Bölüm",
+            "İkinci Bölüm",
+            "Onuncu Bölüm",
+            "On Birinci Bölüm",
+            "On İkinci Bölüm",
+            "On Beşinci Bölüm",
+            "Yirmi Üçüncü Bölüm",
+        ]:
+            self.assertTrue(sd.is_chapter_heading(heading), f"Failed to detect heading: {heading}")
+
+        # Junk scanner bookmark rejection
+        self.assertTrue(is_junk_outline_title("IMG_20200930_0003_1L"))
+        self.assertTrue(is_junk_outline_title("Boş Sayfa"))
+        self.assertTrue(is_junk_outline_title("Page 12"))
+        self.assertFalse(is_junk_outline_title("Birinci Bölüm"))
+
+        class _FakeDoc:
+            def __init__(self, toc, n_pages):
+                self._toc = toc
+                self._n = n_pages
+            def get_toc(self):
+                return self._toc
+            def __len__(self):
+                return self._n
+
+        scanner_doc = _FakeDoc(
+            [[1, f"IMG_20200930_{i:04d}_1L", i] for i in range(1, 51)],
+            n_pages=50,
+        )
+        self.assertEqual(sd.extract_pdf_outline(scanner_doc), {})
+
+        valid_doc = _FakeDoc(
+            [[1, "Birinci Bölüm", 8], [1, "İkinci Bölüm", 26], [1, "Üçüncü Bölüm", 42]],
+            n_pages=100,
+        )
+        self.assertEqual(sd.extract_pdf_outline(valid_doc), {8: "Birinci Bölüm", 26: "İkinci Bölüm", 42: "Üçüncü Bölüm"})
+
 
 if __name__ == "__main__":
     unittest.main()
