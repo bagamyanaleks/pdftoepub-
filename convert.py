@@ -112,7 +112,7 @@ def main():
     parser.add_argument("--ai-repair", action="store_true", default=True, help="Hasarlı/kopuk paragrafları yerel Qwen yapay zeka modeliyle onar (Varsayılan: Açık)")
     parser.add_argument("--no-ai-repair", dest="ai_repair", action="store_false", help="AI metin onarımını devre dışı bırak")
     parser.add_argument("--ai-backend", choices=["transformers", "openai_compatible", "ollama"], default="transformers", help="Yapay zeka motoru")
-    parser.add_argument("--ai-model", default="Qwen/Qwen2.5-1.5B-Instruct", help="Yapay zeka model adı")
+    parser.add_argument("--ai-model", default="Qwen/Qwen3-1.7B", help="Yapay zeka model adı (Varsayılan: Qwen/Qwen3-1.7B)")
     parser.add_argument("--ai-api-base", default="http://localhost:11434/v1", help="Ollama veya yerel API adresi")
 
     args = parser.parse_args()

@@ -204,7 +204,7 @@ class ConversionPipeline:
         calibre_path: Optional[str] = None,
         ai_repair: bool = True,
         ai_backend: str = "transformers",
-        ai_model: str = "Qwen/Qwen2.5-1.5B-Instruct",
+        ai_model: str = "Qwen/Qwen3-1.7B",
         ai_api_base: str = "http://localhost:11434/v1",
         ocr_dpi: int = 250,
         ocr_lang: str = "tur",

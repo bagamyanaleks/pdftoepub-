@@ -1,18 +1,33 @@
 """
 AI-Assisted In-Painting & Deep Literary Text Repair Module.
-Uses lightweight local LLMs (Qwen 2.5 via cached Transformers or local Ollama)
-to reconstruct heavily corrupted, physically cropped, or low-confidence OCR paragraphs.
+Uses lightweight local LLMs (default: Qwen/Qwen3-1.7B with thinking disabled via cached
+Transformers or local Ollama) to reconstruct heavily corrupted, physically cropped, or
+low-confidence OCR paragraphs with strict anti-hallucination verification guardrails.
 """
 
 import re
 import os
 import json
 import urllib.request
+from difflib import SequenceMatcher
 from typing import List, Tuple, Optional, Dict, Any, Set
 
 
+DEFAULT_AI_MODEL = "Qwen/Qwen3-1.7B"
+
 # Global in-process cache so local models are loaded once and reused across jobs
 _MODEL_CACHE: Dict[str, Tuple[Any, Any, str]] = {}
+
+# Pre-compiled regexes for anti-hallucination & output sanitization
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_META_PREFIX_RE = re.compile(
+    r"^(?:Onarılmış\s+paragraf|Düzeltilmiş\s+(?:metin|paragraf)|İşte\s+(?:düzeltilmiş|onarılmış|düzeltme)|"
+    r"Elbette[,!:\s]*|Tabii[,!:\s]*|Not\s*:|Açıklama\s*:|Here\s+is)[\s:\-]*",
+    re.IGNORECASE,
+)
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff]")
+_MULTI_DIGIT_RE = re.compile(r"\b\d{2,}\b")
+_CLEAN_NOISE_FOR_SIM_RE = re.compile(r"[\^~°%&_\\/<>\*]+")
 
 # Pre-compiled regex patterns indicating severe physical scan defects or printer noise
 # (Carefully excludes normal em-dashes '—' and single hyphens)
@@ -103,18 +118,93 @@ def score_paragraph_anomaly(paragraph: str, ocr_confidence: Optional[float] = No
     return score
 
 
+def sanitize_llm_output(raw_output: str) -> str:
+    """Strips Qwen3 <think> blocks, meta-prefixes, and outer markdown/quote wrappers."""
+    if not raw_output:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", raw_output).strip()
+    # Strip unclosed <think> if max_new_tokens truncated mid-thought
+    if "<think>" in cleaned.lower():
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = _META_PREFIX_RE.sub("", cleaned).strip()
+    # Only strip outer triple backticks or unmatched wrapping quotes added by the LLM
+    if cleaned.startswith("```") and cleaned.endswith("```"):
+        cleaned = cleaned.strip("`").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "`"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def validate_repaired_paragraph(original: str, repaired: str) -> Tuple[bool, str]:
+    """
+    Strict 7-layer anti-hallucination validator for LLM paragraph repairs.
+    Returns (is_valid, reason). If False, caller MUST keep the original paragraph.
+    """
+    orig = (original or "").strip()
+    rep = (repaired or "").strip()
+
+    if not rep:
+        return False, "empty_output"
+
+    # 1. Reject chatty / refusal / meta-commentary responses
+    if re.match(
+        r"^(?:üzgünüm|maalesef|bu\s+metin|bu\s+paragraf|hata\s+bulunmamaktadır|düzeltme\s+gerekmiyor|sorry|i\s+cannot)",
+        rep,
+        re.IGNORECASE,
+    ):
+        return False, "meta_commentary"
+
+    # 2. Reject leaked foreign scripts (CJK/Cyrillic/Arabic) absent from original
+    if _FOREIGN_SCRIPT_RE.search(rep) and not _FOREIGN_SCRIPT_RE.search(orig):
+        return False, "foreign_script_leak"
+
+    # 3. Tight character-length ratio guardrail (blocks truncation and invented text)
+    char_ratio = len(rep) / max(1, len(orig))
+    min_ratio = 0.65 if len(orig) < 80 else 0.72
+    max_ratio = 1.32 if len(orig) < 80 else 1.28
+    if not (min_ratio <= char_ratio <= max_ratio):
+        return False, f"length_ratio_out_of_bounds:{char_ratio:.2f}"
+
+    # 4. Word-count stability guardrail
+    orig_words = re.findall(r"[A-Za-zçğıöşüÇĞİÖŞÜâîûÂÎÛ0-9]+", orig)
+    rep_words = re.findall(r"[A-Za-zçğıöşüÇĞİÖŞÜâîûÂÎÛ0-9]+", rep)
+    if len(orig_words) >= 6:
+        word_ratio = len(rep_words) / max(1, len(orig_words))
+        if not (0.72 <= word_ratio <= 1.28):
+            return False, f"word_ratio_out_of_bounds:{word_ratio:.2f}"
+
+    # 5. High textual similarity floor (prevents rewriting/paraphrasing/hallucinating new prose)
+    orig_norm = re.sub(r"\s+", " ", _CLEAN_NOISE_FOR_SIM_RE.sub("", orig)).lower().strip()
+    rep_norm = re.sub(r"\s+", " ", rep).lower().strip()
+    sim = SequenceMatcher(None, orig_norm, rep_norm).ratio()
+    if sim < 0.68:
+        return False, f"low_similarity:{sim:.2f}"
+
+    # 6. Prevent inventing brand-new multi-digit numbers not present in the source paragraph
+    orig_nums = set(_MULTI_DIGIT_RE.findall(orig))
+    rep_nums = set(_MULTI_DIGIT_RE.findall(rep))
+    if rep_nums - orig_nums:
+        return False, "invented_numbers"
+
+    # 7. Never accept an output that is noisier than the input
+    if score_paragraph_anomaly(rep) > score_paragraph_anomaly(orig) + 0.05:
+        return False, "higher_anomaly_score"
+
+    return True, "ok"
+
+
 class AIRepairEngine:
     """
     Selective Local AI Repair Engine for damaged book paragraphs.
     Supports cached Transformers (auto GPU fp16/bf16 or optimized CPU) and local Ollama.
-    Only invokes the LLM on genuinely damaged paragraphs with strict token & length guardrails.
+    Default model: Qwen/Qwen3-1.7B with non-thinking greedy decoding & strict anti-hallucination gates.
     """
 
     def __init__(
         self,
         enabled: bool = False,
         backend: str = "transformers",  # "transformers", "openai_compatible", "ollama"
-        model_name: str = "Qwen/Qwen2.5-1.5B-Instruct",
+        model_name: str = DEFAULT_AI_MODEL,
         api_base: str = "http://localhost:11434/v1",
         api_key: str = "ollama",
         temperature: float = 0.0,
@@ -178,26 +268,26 @@ class AIRepairEngine:
             return paragraph
 
         system_prompt = (
-            "Sen uzman bir Türk dili ve kitap editörüsün. "
-            "Sana taranmış bir romandan alınan ve OCR/tarama hataları içeren bir paragraf verilecek.\n"
-            "GÖREVİN:\n"
-            "1. Anlamsız tarama sembollerini ve bozuk OCR karakterlerini temizle.\n"
-            "2. Türkçe imla, noktalama ve eksik/yanlış okunmuş harfleri bağlama uygun düzelt.\n"
-            "3. Yazarın üslubunu, cümle yapısını, olayları ve karakter isimlerini ASLA değiştirme veya özetleme.\n"
-            "4. Açıklama ya da yorum ekleme; YALNIZCA onarılmış Türkçe paragrafı döndür."
+            "Sen yalnızca OCR tarama hatalarını düzelten titiz bir Türkçe düzeltmensin.\n"
+            "KESİN KURALLAR:\n"
+            "1. YALNIZCA tarama sembollerini (^, ~, %, &, *) sil, kırık/birleşik harfleri ve bariz OCR yazım hatalarını düzelt.\n"
+            "   Örnek: 'mırıl&dandı' -> 'mırıldandı', 'getiri1miş' -> 'getirilmiş', '%& Ahmet' -> 'Ahmet', 'okuyorve' -> 'okuyor ve'.\n"
+            "2. Yazarın cümlelerini ASLA yeniden yazma, özetleme, kısaltma veya yeni kelime/cümle uydurma.\n"
+            "3. Özel isimleri, yer adlarını, sayıları ve anlamlı kelimeleri olduğu gibi koru.\n"
+            "4. Yorum, not veya başlık ekleme; YALNIZCA onarılmış Türkçe paragrafı döndür."
         )
 
         # Keep context compact so prefill latency stays minimal on local hardware
-        ctx_b = context_before[-220:].strip() if context_before else ""
-        ctx_a = context_after[:220].strip() if context_after else ""
+        ctx_b = context_before[-180:].strip() if context_before else ""
+        ctx_a = context_after[:180].strip() if context_after else ""
 
         user_content = ""
         if ctx_b:
-            user_content += f"Önceki bağlam:\n\"{ctx_b}\"\n\n"
-        user_content += f"Hasarlı paragraf:\n\"{paragraph}\"\n\n"
+            user_content += f"Önceki bağlam (değiştirme):\n{ctx_b}\n\n"
+        user_content += f"Onarılacak hasarlı paragraf:\n{paragraph}\n\n"
         if ctx_a:
-            user_content += f"Sonraki bağlam:\n\"{ctx_a}\"\n\n"
-        user_content += "Onarılmış paragraf:"
+            user_content += f"Sonraki bağlam (değiştirme):\n{ctx_a}\n\n"
+        user_content += "Yalnızca onarılmış paragraf:"
 
         try:
             if self.backend == "transformers":
@@ -208,19 +298,38 @@ class AIRepairEngine:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
                 ]
-                text = self._tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                # Explicitly disable Qwen3 thinking mode for fast, deterministic, non-hallucinatory edits
+                try:
+                    text = self._tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                except TypeError:
+                    text = self._tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+
                 model_inputs = self._tokenizer([text], return_tensors="pt").to(self._device)
 
-                # Accurate token-based ceiling (NOT character count!) to prevent slow runaway generation
+                # Tight token ceiling prevents runaway generation or invented sentences
                 para_token_len = len(self._tokenizer.encode(paragraph, add_special_tokens=False))
-                max_new_tokens = max(48, min(int(para_token_len * 1.35) + 32, 512))
+                max_new_tokens = max(32, min(int(para_token_len * 1.25) + 20, 480))
 
                 gen_kwargs: Dict[str, Any] = {
                     "max_new_tokens": max_new_tokens,
                     "do_sample": False,
-                    "repetition_penalty": 1.12,
+                    "repetition_penalty": 1.05,
                     "pad_token_id": self._tokenizer.eos_token_id,
                 }
+                # Clear sampling defaults on model.generation_config when greedy decoding
+                if getattr(self._model, "generation_config", None) is not None:
+                    self._model.generation_config.temperature = None
+                    self._model.generation_config.top_p = None
+                    self._model.generation_config.top_k = None
 
                 with torch.inference_mode():
                     generated_ids = self._model.generate(**model_inputs, **gen_kwargs)
@@ -229,19 +338,21 @@ class AIRepairEngine:
                     output_ids[len(input_ids):]
                     for input_ids, output_ids in zip(model_inputs.input_ids, generated_ids)
                 ]
-                repaired = self._tokenizer.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
+                raw_repaired = self._tokenizer.batch_decode(trimmed, skip_special_tokens=True)[0]
 
             elif self.backend in ("openai_compatible", "ollama"):
-                approx_tokens = max(48, min(int(len(paragraph) / 2.5) + 48, 600))
-                payload = {
+                approx_tokens = max(48, min(int(len(paragraph) / 2.6) + 32, 512))
+                payload: Dict[str, Any] = {
                     "model": self.model_name,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_content},
                     ],
-                    "temperature": 0.1,
+                    "temperature": 0.0,
                     "max_tokens": approx_tokens,
                 }
+                if self.backend == "ollama":
+                    payload["think"] = False
                 req = urllib.request.Request(
                     f"{self.api_base.rstrip('/')}/chat/completions",
                     data=json.dumps(payload).encode("utf-8"),
@@ -249,23 +360,15 @@ class AIRepairEngine:
                 )
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    repaired = data["choices"][0]["message"]["content"].strip()
+                    raw_repaired = data["choices"][0]["message"]["content"]
             else:
                 return paragraph
 
-            # Guardrails: strip any meta prefixes
-            repaired = re.sub(
-                r"^(?:Onarılmış\s+paragraf|Düzeltilmiş\s+metin|İşte\s+düzeltme)[\s:]*",
-                "",
-                repaired,
-                flags=re.IGNORECASE,
-            )
-            repaired = repaired.strip('"`\n ')
-
-            # Validation: Length should stay faithfully close to original (0.6x .. 1.45x)
-            ratio = len(repaired) / max(1, len(paragraph))
-            if 0.60 <= ratio <= 1.45:
+            repaired = sanitize_llm_output(raw_repaired)
+            is_valid, reason = validate_repaired_paragraph(paragraph, repaired)
+            if is_valid:
                 return repaired
+            print(f"[AIRepair] Halüsinasyon/sapma engellendi ({reason}), orijinal paragraf korundu.")
             return paragraph
 
         except Exception as e:

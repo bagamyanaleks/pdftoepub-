@@ -162,7 +162,7 @@
                                 <span><strong>Qwen AI Metin Onarımı (In-Painting)</strong></span>
                             </label>
                             <small style="color: var(--text-muted); display: block; font-size: 0.8rem;">
-                                Ağır hasarlı, kopuk veya taranma sırasında sağ/sol kenarı kesilmiş paragrafları edebî akışa göre Qwen 2.5 ile onarır.
+                                Ağır hasarlı, kopuk veya taranma sırasında kenarı kesilmiş paragrafları halüsinasyon korumalı Qwen 3 (1.7B) ile onarır.
                             </small>
                         </div>
                         <div class="form-group" id="ai-model-container" style="display: block; flex: 1;">
@@ -173,8 +173,10 @@
                             </select>
                             <label for="ai-model">Yapay Zeka Modeli</label>
                             <select id="ai-model" class="custom-select">
-                                <option value="Qwen/Qwen2.5-1.5B-Instruct" selected>Qwen 2.5 (1.5B) - Yüksek Kalite & Akıcı Türkçe</option>
-                                <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen 2.5 (0.5B) - Hızlı & Hafif</option>
+                                <option value="Qwen/Qwen3-1.7B" selected>Qwen 3 (1.7B) - Yeni Nesil & En Tutarlı (Önerilen)</option>
+                                <option value="vngrs-ai/Kumru-2B">Kumru (2B) - Sıfırdan Türkçe Odaklı</option>
+                                <option value="Qwen/Qwen2.5-1.5B-Instruct">Qwen 2.5 (1.5B) - Klasik</option>
+                                <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen 2.5 (0.5B) - Ultra Hızlı & Hafif</option>
                             </select>
                         </div>
                     </div>

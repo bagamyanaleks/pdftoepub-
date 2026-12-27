@@ -45,7 +45,7 @@ class ConvertExistingRequest(BaseModel):
     ocr_lang: str = "tur"
     ai_repair: bool = True
     ai_backend: str = "transformers"
-    ai_model: str = "Qwen/Qwen2.5-1.5B-Instruct"
+    ai_model: str = "Qwen/Qwen3-1.7B"
     title: Optional[str] = None
     author: Optional[str] = None
 
@@ -139,7 +139,7 @@ def run_conversion_job(
     author: Optional[str],
     ai_repair: bool = False,
     ai_backend: str = "transformers",
-    ai_model: str = "Qwen/Qwen2.5-1.5B-Instruct",
+    ai_model: str = "Qwen/Qwen3-1.7B",
     ocr_dpi: int = 250,
     ocr_lang: str = "tur",
 ):
@@ -205,7 +205,7 @@ async def convert_uploaded_file(
     ocr_lang: str = Form("tur"),
     ai_repair: bool = Form(True),
     ai_backend: str = Form("transformers"),
-    ai_model: str = Form("Qwen/Qwen2.5-1.5B-Instruct"),
+    ai_model: str = Form("Qwen/Qwen3-1.7B"),
     title: Optional[str] = Form(None),
     author: Optional[str] = Form(None),
 ):

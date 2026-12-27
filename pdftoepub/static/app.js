@@ -70,12 +70,14 @@ function toggleAiBackend() {
     if (backendSel.value === 'ollama') {
         const models = (systemStatusCache && systemStatusCache.ollama_models && systemStatusCache.ollama_models.length > 0)
             ? systemStatusCache.ollama_models
-            : ['qwen2.5:1.5b', 'qwen2.5:3b', 'qwen2.5:0.5b'];
+            : ['qwen3:1.7b', 'qwen3:4b', 'qwen2.5:1.5b'];
         modelSel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)} (Ollama)</option>`).join('');
     } else {
         modelSel.innerHTML = `
-            <option value="Qwen/Qwen2.5-1.5B-Instruct" selected>Qwen 2.5 (1.5B) - Yüksek Kalite & Akıcı Türkçe</option>
-            <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen 2.5 (0.5B) - Hızlı & Hafif</option>
+            <option value="Qwen/Qwen3-1.7B" selected>Qwen 3 (1.7B) - Yeni Nesil & En Tutarlı (Önerilen)</option>
+            <option value="vngrs-ai/Kumru-2B">Kumru (2B) - Sıfırdan Türkçe Odaklı</option>
+            <option value="Qwen/Qwen2.5-1.5B-Instruct">Qwen 2.5 (1.5B) - Klasik</option>
+            <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen 2.5 (0.5B) - Ultra Hızlı & Hafif</option>
         `;
     }
 }
@@ -238,7 +240,7 @@ async function startConversion() {
     const author = document.getElementById('book-author').value.trim() || null;
     const aiRepair = document.getElementById('ai-repair') ? document.getElementById('ai-repair').checked : false;
     const aiBackend = document.getElementById('ai-backend') ? document.getElementById('ai-backend').value : 'transformers';
-    const aiModel = document.getElementById('ai-model') ? document.getElementById('ai-model').value : 'Qwen/Qwen2.5-1.5B-Instruct';
+    const aiModel = document.getElementById('ai-model') ? document.getElementById('ai-model').value : 'Qwen/Qwen3-1.7B';
 
     let response;
 
