@@ -1,7 +1,7 @@
 """
 Web Application Backend for PDF to EPUB & AZW3 Converter.
 Built with FastAPI. Supports drag-and-drop file upload, workspace PDF selection,
-real-time progress tracking, and direct downloads.
+parallel multi-core OCR controls, local Ollama/Transformers AI repair, and direct downloads.
 """
 
 import os
@@ -14,22 +14,22 @@ from pydantic import BaseModel
 
 try:
     from .pipeline import ConversionPipeline
-    from .ocr import is_tesseract_available, find_tesseract_binary
+    from .ocr import is_tesseract_available, find_tesseract_binary, get_optimal_ocr_workers
+    from .ai_repair import is_ollama_available, list_ollama_models
 except (ImportError, ValueError):
     import sys
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     from pdftoepub.pipeline import ConversionPipeline
-    from pdftoepub.ocr import is_tesseract_available, find_tesseract_binary
+    from pdftoepub.ocr import is_tesseract_available, find_tesseract_binary, get_optimal_ocr_workers
+    from pdftoepub.ai_repair import is_ollama_available, list_ollama_models
 
 
-app = FastAPI(title="PDF to EPUB & AZW3 Studio", version="1.0.0")
+app = FastAPI(title="PDF to EPUB & AZW3 Studio", version="2.0.0")
 
-# Serve static files
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 os.makedirs(STATIC_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-# In-memory job state store
 jobs: Dict[str, Dict[str, Any]] = {}
 
 WORKSPACE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -39,8 +39,10 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 class ConvertExistingRequest(BaseModel):
     filename: str
-    ocr_mode: str = "force"
+    ocr_mode: str = "auto"
     ocr_engine: str = "tesseract"
+    ocr_dpi: int = 250
+    ocr_lang: str = "tur"
     ai_repair: bool = True
     ai_backend: str = "transformers"
     ai_model: str = "Qwen/Qwen2.5-1.5B-Instruct"
@@ -75,30 +77,40 @@ def get_cached_system_status() -> Dict[str, Any]:
             azw_conv = AZW3Converter()
             tess_avail = is_tesseract_available()
             tess_path = find_tesseract_binary()
+            ollama_avail = is_ollama_available()
+            ollama_models = list_ollama_models() if ollama_avail else []
 
             _SYSTEM_STATUS = {
                 "cuda_available": cuda_avail,
                 "device_name": device_name,
+                "cpu_count": os.cpu_count() or 4,
+                "ocr_workers": get_optimal_ocr_workers(),
                 "tesseract_available": tess_avail,
                 "tesseract_path": tess_path,
                 "calibre_available": azw_conv.is_available,
-                "calibre_path": azw_conv.calibre_exe
+                "calibre_path": azw_conv.calibre_exe,
+                "ollama_available": ollama_avail,
+                "ollama_models": ollama_models,
             }
         except Exception:
             _SYSTEM_STATUS = {
                 "cuda_available": False,
                 "device_name": "CPU",
+                "cpu_count": os.cpu_count() or 4,
+                "ocr_workers": get_optimal_ocr_workers(),
                 "tesseract_available": False,
                 "tesseract_path": None,
                 "calibre_available": False,
-                "calibre_path": None
+                "calibre_path": None,
+                "ollama_available": False,
+                "ollama_models": [],
             }
     return _SYSTEM_STATUS
 
 
 @app.get("/api/system-status")
 async def get_system_status():
-    """Returns GPU and Calibre availability status from safe cache."""
+    """Returns local hardware, Tesseract, Calibre, and Ollama status."""
     return get_cached_system_status()
 
 
@@ -113,7 +125,7 @@ async def list_workspace_pdfs():
             pdf_files.append({
                 "name": f,
                 "size_mb": size_mb,
-                "path": full_p
+                "path": full_p,
             })
     return {"pdfs": pdf_files}
 
@@ -127,11 +139,13 @@ def run_conversion_job(
     author: Optional[str],
     ai_repair: bool = False,
     ai_backend: str = "transformers",
-    ai_model: str = "Qwen/Qwen2.5-1.5B-Instruct"
+    ai_model: str = "Qwen/Qwen2.5-1.5B-Instruct",
+    ocr_dpi: int = 250,
+    ocr_lang: str = "tur",
 ):
     filename = jobs.get(job_id, {}).get("filename", os.path.basename(pdf_path))
-    ai_str = f", AI Onarım: Açık ({ai_model})" if ai_repair else ""
-    print(f"\n[+] Dönüştürme Başlatıldı: '{filename}' (OCR Modu: {ocr_mode}, Motor: {ocr_engine}{ai_str})")
+    ai_str = f", AI Onarım: Açık ({ai_backend}: {ai_model})" if ai_repair else ", AI Onarım: Kapalı"
+    print(f"\n[+] Dönüştürme Başlatıldı: '{filename}' (Mod: {ocr_mode}, Motor: {ocr_engine}, {ocr_dpi} DPI, Dil: {ocr_lang}{ai_str})")
 
     jobs[job_id]["status"] = "processing"
     jobs[job_id]["progress"] = 0.05
@@ -142,7 +156,9 @@ def run_conversion_job(
         ocr_engine=ocr_engine,
         ai_repair=ai_repair,
         ai_backend=ai_backend,
-        ai_model=ai_model
+        ai_model=ai_model,
+        ocr_dpi=ocr_dpi,
+        ocr_lang=ocr_lang,
     )
 
     last_milestone = [-1]
@@ -151,12 +167,8 @@ def run_conversion_job(
         jobs[job_id]["progress"] = percent
         jobs[job_id]["message"] = msg
 
-        # Log essential milestone updates only (every 20% or key stages)
         milestone = int(percent * 100)
-        is_key_stage = (
-            milestone >= 70
-            or milestone >= last_milestone[0] + 20
-        )
+        is_key_stage = milestone >= 70 or milestone >= last_milestone[0] + 20
         if is_key_stage and milestone != last_milestone[0]:
             last_milestone[0] = milestone
             print(f"    --> [%{milestone:02d}] {msg}")
@@ -167,13 +179,16 @@ def run_conversion_job(
             output_dir=OUTPUT_DIR,
             title=title,
             author=author,
-            progress_callback=on_progress
+            progress_callback=on_progress,
         )
         jobs[job_id]["status"] = "completed"
         jobs[job_id]["progress"] = 1.0
         jobs[job_id]["message"] = "Tamamlandı!"
         jobs[job_id]["result"] = res
-        print(f"[✓] Dönüştürme Tamamlandı: '{filename}' (Toplam {res.get('total_chapters', '-')} bölüm)\n")
+        print(
+            f"[✓] Dönüştürme Tamamlandı: '{filename}' "
+            f"({res.get('chapter_count', '-')} bölüm, {res.get('elapsed_seconds', '-')} sn)\n"
+        )
     except Exception as e:
         jobs[job_id]["status"] = "failed"
         jobs[job_id]["message"] = f"Hata: {str(e)}"
@@ -184,13 +199,15 @@ def run_conversion_job(
 async def convert_uploaded_file(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    ocr_mode: str = Form("force"),
+    ocr_mode: str = Form("auto"),
     ocr_engine: str = Form("tesseract"),
+    ocr_dpi: int = Form(250),
+    ocr_lang: str = Form("tur"),
     ai_repair: bool = Form(True),
     ai_backend: str = Form("transformers"),
     ai_model: str = Form("Qwen/Qwen2.5-1.5B-Instruct"),
     title: Optional[str] = Form(None),
-    author: Optional[str] = Form(None)
+    author: Optional[str] = Form(None),
 ):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Lütfen geçerli bir PDF dosyası yükleyin.")
@@ -210,7 +227,7 @@ async def convert_uploaded_file(
         "status": "queued",
         "progress": 0.0,
         "message": "Sıraya alındı...",
-        "result": None
+        "result": None,
     }
 
     background_tasks.add_task(
@@ -223,7 +240,9 @@ async def convert_uploaded_file(
         author,
         ai_repair,
         ai_backend,
-        ai_model
+        ai_model,
+        ocr_dpi,
+        ocr_lang,
     )
 
     return {"job_id": job_id}
@@ -232,7 +251,7 @@ async def convert_uploaded_file(
 @app.post("/api/convert-existing")
 async def convert_existing_file(
     req: ConvertExistingRequest,
-    background_tasks: BackgroundTasks
+    background_tasks: BackgroundTasks,
 ):
     pdf_path = os.path.join(WORKSPACE_DIR, req.filename)
     if not os.path.exists(pdf_path):
@@ -245,7 +264,7 @@ async def convert_existing_file(
         "status": "queued",
         "progress": 0.0,
         "message": "Sıraya alındı...",
-        "result": None
+        "result": None,
     }
 
     background_tasks.add_task(
@@ -258,7 +277,9 @@ async def convert_existing_file(
         req.author,
         req.ai_repair,
         req.ai_backend,
-        req.ai_model
+        req.ai_model,
+        req.ocr_dpi,
+        req.ocr_lang,
     )
 
     return {"job_id": job_id}
@@ -292,7 +313,7 @@ async def download_converted_file(fmt: str, job_id: str):
     return FileResponse(
         target,
         media_type=media_type,
-        filename=os.path.basename(target)
+        filename=os.path.basename(target),
     )
 
 
@@ -300,4 +321,3 @@ if __name__ == "__main__":
     import uvicorn
     print("\n[+] Web Studio Doğrudan Başlatılıyor: http://127.0.0.1:8000")
     uvicorn.run(app, host="127.0.0.1", port=8000)
-

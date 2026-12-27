@@ -111,6 +111,38 @@ class TestTextCleaner(unittest.TestCase):
         c4 = self.cleaner.clean_ocr_errors(t4)
         self.assertIn("çıkar.", c4)
 
+    def test_circumflex_dehyphenation_and_em_dash_preservation(self):
+        # Circumflex vowels (â, î, û) must dehyphenate cleanly
+        self.assertEqual(self.cleaner.dehyphenate("antikacı dükkâ-\nnı"), "antikacı dükkânı")
+        self.assertEqual(self.cleaner.dehyphenate("Kâ-\nğıt kalem"), "Kâğıt kalem")
+        self.assertEqual(self.cleaner.dehyphenate("dükkâ- nı"), "dükkânı")
+        # Em-dashes in Turkish prose must NEVER be glued together
+        em = "sonra —yani mesele yansıdığında— herkes sustu"
+        self.assertEqual(self.cleaner.dehyphenate(em), em)
+        self.assertEqual(self.cleaner.heal_split_words(em), em)
+
+    def test_safe_turkish_and_english_preservation(self):
+        # Must NOT corrupt valid English words, numbered lists, or proper noun commas
+        sample = "Claire ve Felix club kapısında geldi, Roma'da A sınıfı 2) ikinci madde (ne?) dedi."
+        cleaned = self.cleaner.clean_ocr_errors(sample)
+        cleaned = self.cleaner.heal_split_words(cleaned)
+        self.assertIn("Claire", cleaned)
+        self.assertIn("Felix", cleaned)
+        self.assertIn("club", cleaned)
+        self.assertIn("geldi, Roma'da", cleaned)
+        self.assertIn("A sınıfı", cleaned)
+        self.assertIn("2)", cleaned)
+        self.assertIn("(ne?)", cleaned)
+
+    def test_turkish_ocr_ii_and_repeated_headers(self):
+        self.assertIn("Roma'dan", self.cleaner.clean_ocr_errors("Roma'daıı"))
+        self.assertIn("Ayrıca", self.cleaner.clean_ocr_errors("Aynca"))
+        self.assertIn("kâğıt", self.cleaner.clean_ocr_errors("kâgit"))
+        self.cleaner.learn_repeated_headers([["Ateşin Şarkısı"], ["Tess Gerritsen"]] * 10, total_pages=20)
+        self.assertTrue(self.cleaner.is_likely_header_footer("Ateşin Şarkısı"))
+        self.assertTrue(self.cleaner.is_likely_header_footer("Test Gerrltsen"))
+        self.assertFalse(self.cleaner.is_likely_header_footer("Ateşin şarkısı odada yankılanmaya başladı."))
+
 
 if __name__ == "__main__":
     unittest.main()

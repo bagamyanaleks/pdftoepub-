@@ -36,7 +36,7 @@
                 </div>
                 <div class="badge badge-gpu" id="gpu-badge">
                     <span class="indicator pulse"></span>
-                    <span class="badge-label" id="gpu-label">NVIDIA RTX 3050 (CUDA Aktif)</span>
+                    <span class="badge-label" id="gpu-label">Donanım Kontrol Ediliyor...</span>
                 </div>
                 <div class="badge badge-local">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -119,9 +119,27 @@
                         <div class="form-group">
                             <label for="ocr-mode">Tarama Kapsamı</label>
                             <select id="ocr-mode" class="custom-select">
-                                <option value="auto">Akıllı Otomatik (Yalnızca Gerektiğinde)</option>
-                                <option value="force" selected>Tüm Sayfaları OCR'dan Geçir (En Yüksek Kalite)</option>
-                                <option value="none">OCR Yapma (Yalnızca Vektör Metin)</option>
+                                <option value="auto" selected>Akıllı Otomatik (Önerilen — Bozuk & Taranmış Sayfalar)</option>
+                                <option value="force">Tüm Sayfaları OCR'dan Geçir (Zorunlu)</option>
+                                <option value="none">OCR Yapma (Yalnızca Temiz Dijital PDF)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label for="ocr-dpi">OCR Çözünürlük / Hız</label>
+                            <select id="ocr-dpi" class="custom-select">
+                                <option value="250" selected>Dengeli — 250 DPI (Önerilen, Hızlı & Net)</option>
+                                <option value="200">Çok Hızlı — 200 DPI (Temiz Taramalar)</option>
+                                <option value="300">Maksimum — 300 DPI (Küçük / Silik Yazılar)</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="ocr-lang">OCR Dil Modeli</label>
+                            <select id="ocr-lang" class="custom-select">
+                                <option value="tur" selected>Türkçe (Önerilen — %35 Daha Hızlı & Net)</option>
+                                <option value="tur+eng">Türkçe + İngilizce (Çift Dilli Kitaplar)</option>
                             </select>
                         </div>
                     </div>
@@ -148,10 +166,15 @@
                             </small>
                         </div>
                         <div class="form-group" id="ai-model-container" style="display: block; flex: 1;">
+                            <label for="ai-backend">Yerel YZ Motoru</label>
+                            <select id="ai-backend" class="custom-select" onchange="toggleAiBackend()" style="margin-bottom: 8px;">
+                                <option value="transformers" selected>Yerel Transformers (Kurulumsuz)</option>
+                                <option value="ollama">Yerel Ollama (Kuruluysa Çok Hızlı)</option>
+                            </select>
                             <label for="ai-model">Yapay Zeka Modeli</label>
                             <select id="ai-model" class="custom-select">
                                 <option value="Qwen/Qwen2.5-1.5B-Instruct" selected>Qwen 2.5 (1.5B) - Yüksek Kalite & Akıcı Türkçe</option>
-                                <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen 2.5 (0.5B) - Ultra Hızlı</option>
+                                <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen 2.5 (0.5B) - Hızlı & Hafif</option>
                             </select>
                         </div>
                     </div>
@@ -223,7 +246,7 @@
 
                     <div class="processing-animation">
                         <div class="spinner"></div>
-                        <p class="processing-note">RTX 3050 GPU ile yerel olarak işleniyor. Bilgisayarınızdan harici veri çıkışı yapılmaz.</p>
+                        <p class="processing-note" id="processing-note">%100 yerel olarak çok çekirdekli işlemci ile işleniyor. Bilgisayarınızdan harici veri çıkışı yapılmaz.</p>
                     </div>
                 </div>
 

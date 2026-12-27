@@ -1,12 +1,20 @@
 """
 Text cleaner and Turkish linguistic post-processor for PDF to EPUB/AZW3 conversion.
-Handles de-hyphenation, header/footer removal, Turkish diacritics, OCR error correction,
-dialogue formatting, and paragraph reconstruction.
+Handles de-hyphenation (including circumflex vowels âîû), book-wide running header/footer removal,
+Turkish diacritics & orthography fixes, OCR error correction, dialogue formatting,
+and geometry-aware paragraph reconstruction with pre-compiled regexes for speed.
 """
 
 import re
 import unicodedata
-from typing import List, Dict, Optional, Tuple, Set
+from difflib import SequenceMatcher
+from typing import List, Dict, Optional, Tuple, Set, Pattern
+
+
+# Turkish alphabet classes including circumflex vowels (â, î, û)
+_TR_L = "a-zçğıöşüâîû"
+_TR_U = "A-ZÇĞİÖŞÜÂÎÛ"
+_TR_A = _TR_L + _TR_U
 
 
 def turkish_lower(s: str) -> str:
@@ -23,15 +31,29 @@ def turkish_upper(s: str) -> str:
     return s.replace("i", "İ").replace("ı", "I").upper()
 
 
+def _ascii_fuzzy(s: str) -> str:
+    """Normalizes Turkish/Latin text to lowercase ASCII alphanumerics for fuzzy header matching."""
+    table = str.maketrans({
+        'ç': 'c', 'Ç': 'c', 'ğ': 'g', 'Ğ': 'g',
+        'ı': 'i', 'I': 'i', 'İ': 'i', 'i': 'i',
+        'ö': 'o', 'Ö': 'o', 'ş': 's', 'Ş': 's',
+        'ü': 'u', 'Ü': 'u', 'â': 'a', 'Â': 'a',
+        'î': 'i', 'Î': 'i', 'û': 'u', 'Û': 'u',
+    })
+    return re.sub(r"[^a-z0-9]", "", s.translate(table).lower())
+
+
 # Common Turkish abbreviations where period before lowercase is expected
 TURKISH_ABBREVIATIONS = {
-    "vb", "vs", "bkz", "dr", "prof", "av", "sn", "st", "jr", "mr", "mrs", "ms",
-    "sf", "s", "no", "mad", "cad", "sok", "apt", "bl", "böl"
+    "vb", "vs", "bkz", "dr", "prof", "doç", "yrd", "av", "sn", "st", "jr", "sr",
+    "mr", "mrs", "ms", "sf", "s", "no", "mad", "cad", "sok", "apt", "bl", "böl",
+    "cm", "mm", "km", "kg", "gr", "mg", "ml", "lt", "dk", "sa", "yy", "örn", "ör",
+    "krş", "çev", "haz", "der", "ed", "yay", "mah", "bul", "ltd", "şti", "inc", "co",
+    "hz", "alb", "yzb", "bnb", "org", "gen", "uzm", "müh", "mim"
 }
 
 
 # Publisher font encoding mapping for corrupted Ethiopic glyphs (\u12e3 to \u130d)
-# Legacy publishing software mapped Turkish/Latin letters to Ethiopic Unicode codepoints
 ETHIOPIC_PDF_CHAR_MAP = {
     '\u12e3': 'ı', '\u12e4': 'e', '\u12e5': 't', '\u12e6': 'm', '\u12e7': 'ğ', '\u12e8': 'e',
     '\u12e9': "'", '\u12ea': 'r', '\u12eb': 'k', '\u12ec': 'e', '\u12ed': 'r', '\u12ee': 'y',
@@ -42,18 +64,18 @@ ETHIOPIC_PDF_CHAR_MAP = {
     '\u1307': 'k', '\u1308': 't', '\u1309': 'a', '\u130a': 'a', '\u130b': 'y', '\u130c': 'k',
     '\u130d': 'e'
 }
+_ETHIOPIC_TRANS = str.maketrans(ETHIOPIC_PDF_CHAR_MAP)
 
 
-
-# Common Turkish OCR misrecognitions
-OCR_REPLACEMENTS = [
+# Pre-compiled Turkish OCR replacement rules
+_RAW_OCR_REPLACEMENTS: List[Tuple[str, str]] = [
     # Ligatures
     (r"\ufb01", "fi"),
     (r"\ufb02", "fl"),
     (r"\ufb00", "ff"),
     (r"\ufb03", "ffi"),
     (r"\ufb04", "ffl"),
-    
+
     # Numbers and symbols misread for whole common Turkish words
     (r"\bb[1ı]r\b", "bir"),
     (r"\b1le\b", "ile"),
@@ -63,17 +85,35 @@ OCR_REPLACEMENTS = [
     (r"\bg[1ı]b[1ı]\b", "gibi"),
     (r"\byada\b", "ya da"),
 
-    # Middle dots and bullets appearing as dirt inside or around words
-    (r"(?<=[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])[ \t]*[·•][ \t]*(?=[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])", ""),
-    (r"[·•]\s*([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]+)", r"\1"),
+    # High-confidence Turkish OCR orthography & diacritic repairs (zero false positives)
+    (r"\bAynca\b", "Ayrıca"),
+    (r"\baynca\b", "ayrıca"),
+    (r"\bArtik\b", "Artık"),
+    (r"\bartik\b", "artık"),
+    (r"\bKâgit\b", "Kâğıt"),
+    (r"\bkâgit\b", "kâğıt"),
+    (r"\bkağit\b", "kâğıt"),
+    (r"\bKskiden\b", "Eskiden"),
+    (r"\bkskiden\b", "eskiden"),
+    (r"\bkörkuyorum\b", "korkuyorum"),
+    (r"\bbakmamısim\b", "bakmamışım"),
+    (r"\bmatemadksiz\b", "matematiksiz"),
+    (r"\btetikJemiş\b", "tetiklemiş"),
+    (r"\bfisıltı\b", "fısıltı"),
+    (r"\bfisilti\b", "fısıltı"),
+    (r"\bcilderin\b", "ciltlerin"),
 
-    # In-word periods from dust/scan noise (e.g. 'Mex.ico' -> 'Mexico', 'Gr.aciela' -> 'Graciela')
-    (r"(?<=[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]{2})\.(?=[a-zçğıöşü]{2,}\b)", ""),
+    # Middle dots and bullets appearing as dirt inside or around words
+    (rf"(?<=[{_TR_A}])[ \t]*[·•][ \t]*(?=[{_TR_A}])", ""),
+    (rf"[·•]\s*([{_TR_A}]+)", r"\1"),
+
+    # In-word periods from dust/scan noise (skip URLs & domains)
+    (rf"(?<!www)(?<=[{_TR_A}]{{2}})\.(?=[{_TR_L}]{{2,}}\b)(?!com\b|org\b|net\b|edu\b|gov\b|tr\b)", ""),
 
     # Double/stray quotes inside words (e.g. 'dünya"y"ıgözlerimizin' -> 'dünyayı gözlerimizin')
-    (r'([a-zçğıöşüA-ZÇĞİÖŞÜ])["”\']([a-zçğıöşüA-ZÇĞİÖŞÜ])["”\']([a-zçğıöşüA-ZÇĞİÖŞÜ])\s*', r'\1\2\3 '),
-    (r'(?<=[a-zçğıöşü])"(?=[a-zçğıöşü])', ""),
-    (r'\b[1ı]{2}(?=[A-ZÇĞİÖŞÜ])', '"'),  # '11En iyi' / 'ııEn iyi' -> '"En iyi'
+    (rf'([{_TR_A}])["”\']([{_TR_A}])["”\']([{_TR_A}])\s*', r'\1\2\3 '),
+    (rf'(?<=[{_TR_L}])"(?=[{_TR_L}])', ""),
+    (rf'\b[1ı]{{2}}(?=[{_TR_U}])', '"'),
 
     # Ampersand misrecognitions inside words & standard expressions
     (r"\bbu\s+ar&\s+da\s+da\b", "bu arada da"),
@@ -82,21 +122,22 @@ OCR_REPLACEMENTS = [
     (r"\bd&vam\b", "devam"),
     (r"\bOys&\b", "Oysa"),
     (r"\boyn&\b", "oyna"),
-    (r"([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])&([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])", r"\1a\2"),
+    (rf"([{_TR_A}])&([{_TR_A}])", r"\1a\2"),
 
     # Digit '7' misread for question mark '?'
     (r"(\b(?:mı|mi|mu|mü|misin|misiniz|musun|musunuz|miydi|mıydı|miymiş|mıymış|miyim|mıyım))7\b", r"\1?"),
-    (r"([a-zçğıöşüA-ZÇĞİÖŞÜ]{3,})7\b(?=[\s\"”'\)—\.\?!]|$)", r"\1?"),
+    (rf"([{_TR_A}]{{3,}})7\b(?=[\s\"”'\)—\.\?!]|$)", r"\1?"),
     (r"(\bm[ıi]|\bmu|\bmü):(?=\?)", r"\1"),
     (r":+\?", "?"),
 
-    # Common OCR letter confusions in Turkish
-    (r"\bcl([a-zçğıöşüA-ZÇĞİÖŞÜ]+)", r"d\1"),    # clünya -> dünya, clar -> dar
-    (r"\b[ı1]([aeiouöüAEIİOUÖÜ][a-zçğıöşü]{2,})\b", r"\1"),  # Leading stray dotless-ı/1 before vowel (1istediğim -> istediğim)
-    (r"\b1([a-zçğıöşü]{2,})", r"i\1"),          # 1çinde -> içinde, 1le -> ile
-    (r"([a-zçğıöşü])1([a-zçğıöşü])", r"\1ı\2"),   # yap1lan -> yapılan
+    # Safe 'cl' -> 'd' ONLY when unmistakably Turkish (never corrupting club, classic, Claire, clinic)
+    (r"\bcl([üöışğç][a-zçğıöşüâîû]+)", r"d\1"),
+    (r"\bcl(ar|aha|emiştim|oktor|ışarı|ur[a-zçğıöşü]*|oğru[a-zçğıöşü]*)\b", r"d\1"),
+    (r"\b[ı1]([aeiouöüAEIİOUÖÜ][a-zçğıöşü]{2,})\b", r"\1"),
+    (r"\b1([a-zçğıöşü]{2,})", r"i\1"),
+    (rf"([{_TR_L}])1([{_TR_L}])", r"\1ı\2"),
 
-    # Specific corrupted author, character, and title names
+    # Specific legacy OCR corruptions preserved for compatibility
     (r"\bOscar\s+[ıIİi1]?[lL]ew[li]s\b", "Oscar Lewis"),
     (r"\b[ıIİi1][lL]ew[li]s\b", "Lewis"),
     (r"\böldüSünde\b", "öldüğünde"),
@@ -118,7 +159,7 @@ OCR_REPLACEMENTS = [
     (r"\bMek['’]sika'", "Meksika'"),
     (r"\bÇocukla['’]rı['’]nda\b", "Çocukları'nda"),
     (r"\banlayıx\b", "anlayış"),
-    (r"\b([a-zçğıöşü]+)[ıi]x\b", r"\1ış"),
+    (r"\b([a-zçğıöşü]+)ıx\b", r"\1ış"),
     (r"\bCQCUKLARI\b", "ÇOCUKLARI"),
     (r"\bCQCUK\b", "ÇOCUK"),
     (r"\bSANCEZ\b", "SANÇEZ"),
@@ -136,7 +177,7 @@ OCR_REPLACEMENTS = [
     (r"\bEllt\s+altı\b", "Elli altı"),
     (r"\byuzu\s+gozu\b", "yüzü gözü"),
 
-    # Book-specific OCR distortions and internal colon/character misrecognitions
+    # Legacy book-specific OCR distortions
     (r"\botw:\s*anların\b", "oturanların"),
     (r"\bPa:\s*[ıi1]w\b", "Pazar"),
     (r"\bgizlfliği([a-zçğıöşü]*)\b", r"gizliliği\1"),
@@ -144,8 +185,7 @@ OCR_REPLACEMENTS = [
     (r"\b([A-Za-zçğıöşü]+)clre\b", r"\1dre"),
     (r"\bekraba\b", "akraba"),
     (r"\b[ı1]evine\b", "evine"),
-    (r"\b[ı1]([aeiouöü][a-zçğıöşü]{2,})\b", r"\1"),  # Leading stray dotless-ı/1 before vowel
-    (r"\b([a-zçğıöşüA-ZÇĞİÖŞÜ]+)ıe(ri|re|r|k|n|ce|cek|di|miş|mez)\b", r"\1le\2"),  # ödemeıeri -> ödemeleri
+    (rf"\b([{_TR_A}]+)ıe(ri|re|r|k|n|ce|cek|di|miş|mez)\b", r"\1le\2"),
     (r"\bGua['’]dalupe\b", "Guadalupe"),
     (r"\bol[ıi1]?v[ıi1]ağı\b", "olanağı"),
     (r"\bBunlarkısa\b", "Bunlar kısa"),
@@ -156,7 +196,6 @@ OCR_REPLACEMENTS = [
     (r"\blahme\.?eun\b", "lahmacun"),
     (r"\bTal[ıi]:\s*o:\s*", "Taco: "),
     (r"\bkültürü\s+[ıi1]\s+içinde\b", "kültürü içinde"),
-    (r"\b([A-Za-zçğıöşü]+)cl\b", r"\1d"),  # Word-final 'cl' misread for 'd'
     (r"\bclemiştim\b", "demiştim"),
     (r"\bmukavvadanclı\b", "mukavvadandı"),
     (r"\bcenclzeyle\b", "cenazeyle"),
@@ -180,15 +219,15 @@ OCR_REPLACEMENTS = [
     (r"\bNovlo\b", "Novio"),
     (r"\bTortille\.?\b", "Tortilla"),
     (r"\bAl:,\s*al:,\s*ak\b", "Agüita, agüita, agua"),
-    (r"([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]+)\s*[\.,;:>]+\s*:", r"\1:"),  # Strip stray period/comma before colon in definition terms
-    (r"\.\.(?!\.)", "."),  # Double periods to single period
+    (rf"([{_TR_A}]+)\s*[\.,;:>]+\s*:", r"\1:"),
+    (r"\.\.(?!\.)", "."),
 
-    # OCR noise: underscores inside words (e.g. ye_dim -> yedim, etm_ek -> etmek)
-    (r"([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])_([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])", r"\1\2"),
+    # OCR noise: underscores inside words
+    (rf"([{_TR_A}])_([{_TR_A}])", r"\1\2"),
 
-    # OCR noise: \J or \j inside words (e.g. Man\Jel -> Manuel, yokt\Jr -> yoktur)
+    # OCR noise: \J or \j inside words
     (r"\bMan\\?Jel\b", "Manuel"),
-    (r"([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])\\[Jj]([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])", r"\1u\2"),
+    (rf"([{_TR_A}])\\[Jj]([{_TR_A}])", r"\1u\2"),
     (r"\bbüyuk\b", "büyük"),
 
     # Digits misread for letters or punctuation inside Turkish words
@@ -201,25 +240,25 @@ OCR_REPLACEMENTS = [
     (r"\by3tak", "yatak"),
     (r"\b([a-zçğıöşü]+)l8\b", r"\1li"),
     (r"\bg6r([a-zçğıöşü]*)", r"gör\1"),
-    (r"\b9([a-zçğıöşü]{2,})", r"g\1"),
+    (r"\b9([a-zçğıöşü]{3,})", r"g\1"),
     (r"([a-zçğıöşü])9([a-zçğıöşü])", r"\1g\2"),
 
     # Trailing roman numerals at the end of preface paragraphs
     (r",\s*[ivxlcdmı1u]{1,6}\s*[·•\.]*$", "."),
 
-    # Stray apostrophes splitting common lowercase words (birey'cilik -> bireycilik, şük'ran -> şükran)
-    (r"\b([a-zçğıöşü]{2,})['’]([a-zçğıöşü]{2,})\b", r"\1\2"),
+    # Stray apostrophes splitting common lowercase words (skip valid contractions/names with uppercase)
+    (r"\b([a-zçğıöşü]{3,})['’]([a-zçğıöşü]{3,})\b", r"\1\2"),
 
     # Turkish InDesign / publisher font corruption & glyph mapping fixes
-    (r"['\"‘“]?\u0110([a-zçğıöşüA-ZÇĞİÖŞÜ])", r'"A\1'),   # 'Đdı -> "Adı, 'Đnladık -> "Anladık
+    (rf"['\"‘“]?\u0110([{_TR_A}])", r'"A\1'),
     (r"\b\u0110([a-zçğıöşü]+)", r"A\1"),
     (r"\u0110", r'"A'),
-    (r"[\.;:>\s]{0,2};>[\"”']?", '?"'),                     # ;>" or .;>" -> ?"
-    (r"[\.;:>\s]{0,2};>", '?'),                             # ;> -> ?
-    (r"\b([a-zçğıöşüA-ZÇĞİÖŞÜ]+)\s+[ıi]nı\?", r"\1 mı?"),   # O kadar ını? -> O kadar mı?
+    (r"[\.;:>\s]{0,2};>[\"”']?", '?"'),
+    (r"[\.;:>\s]{0,2};>", '?'),
+    (rf"\b([{_TR_A}]+)\s+[ıi]nı\?", r"\1 mı?"),
     (r"\b[ıi]nı\?", "mı?"),
 
-    # Specific corrupted word / kerning artifacts from publisher PDF text layers
+    # Specific corrupted word / kerning artifacts
     (r"\bk\s*,\s*,\s*çı\s*ar\.?", " çıkar."),
     (r"[,„\s]{1,4}çı\s*kar\b", " çıkar"),
     (r"\bk\s*,\s*,\s*ıyıp\b", " kıyıp"),
@@ -236,10 +275,10 @@ OCR_REPLACEMENTS = [
     (r"\bN\s*e\s*den\s*[\.;>]+", 'Neden?"'),
     (r"\bYusufa\b", "Yusuf'a"),
 
-    # Target paragraph fixes and associated OCR distortions
+    # Legacy paragraph repairs
     (r"\bt<\![\?ŞşsSl1ıt]{3,8}\.?", "taşıttı."),
     (r"\bmahallelıırinde\b", "mahallelerinde"),
-    (r"([a-zçğıöşüA-ZÇĞİÖŞÜ]+)lııri([a-zçğıöşü]*)", r"\1leri\2"),
+    (rf"([{_TR_A}]+)lııri([a-zçğıöşü]*)", r"\1leri\2"),
     (r"\b(?:bir\s+)?süTü\b", "bir sürü"),
     (r"[«\"“<]{0,2}[Vv]ecindadn?dı\b", '"Vecindad"dı'),
     (r"\bikl\b(?=\s+[a-zçğıöşü]+)", "iki"),
@@ -249,10 +288,10 @@ OCR_REPLACEMENTS = [
     (r"\bHem\s*:\s*sonra\b", "Hem sonra"),
     (r"\bihaneye\s+uğra", "ihanete uğra"),
 
-    # Strip leaked printer sheet forma signatures inside text (e.g. "sançezin çocukları 81/6", "saoçezio ocokları 225/15", "17/2")
-    (r"\b[sSşŞ][a-zA-ZçğıöşüA-ZÇĞİÖŞÜ'’\s]{3,22}\s+\d{1,4}\s*[\/\\]\s*\d{1,3}\b\.?", ""),
+    # Strip leaked printer sheet forma signatures (e.g. "sançezin çocukları 81/6")
+    (rf"\b[sSşŞ][{_TR_A}'’\s]{{3,22}}\s+\d{{1,4}}\s*[\/\\]\s*\d{{1,3}}\b\.?", ""),
 
-    # General 'lıı' OCR distortions across the book
+    # General 'lıı' distortions
     (r"\bPaulıı\b", "Paula"),
     (r"\bNovlıı\b", "Novia"),
     (r"\balıırak\b", "alarak"),
@@ -264,6 +303,10 @@ OCR_REPLACEMENTS = [
     (r"\b(?:lıııcı|illlcı)\b", "ilacı"),
     (r"\blıabama\b", "babama"),
     (r"\bçıkl\!ıırdı\b", "çıkardı"),
+
+    # 'ıı' NEVER occurs in valid Turkish words — classic OCR misread of 'n' (placed after specific 'lıı' rules)
+    (rf"(?<=[{_TR_A}])ıı(?=[{_TR_A}'’])", "n"),
+    (rf"(?<=[{_TR_A}])ıı\b", "n"),
 
     # Publisher font artifacts: capital 'A' for Turkish circumflex 'â'
     (r"\b(dükk|nik|sil|imk|fedak|rüzg|hik|ihtil|il|tel|şik)A([a-zçğıöşü]*)\b", r"\1â\2"),
@@ -415,42 +458,50 @@ OCR_REPLACEMENTS = [
     (r'\bya\s+dıı\.\b', "ya da,"),
 
     # Underscores at start or end of words
-    (r"(?<=\s)_([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]+)", r"\1"),
-    (r"([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]+)_(?=[\s\.,;:\?!]|$)", r"\1"),
-    
+    (rf"(?<=\s)_([{_TR_A}]+)", r"\1"),
+    (rf"([{_TR_A}]+)_(?=[\s\.,;:\?!]|$)", r"\1"),
+
     # Quotation & punctuation normalization
-    (r"[«»]|<<|>>", '"'),                      # Guillemets and double angle brackets -> double quote
-    (r"(?<=\s)<(?=[a-zçğıöşüA-ZÇĞİÖŞÜ])", '"'), # OCR '<kelime' -> '"kelime' (misread open quote)
-    (r"(?<=[a-zçğıöşüA-ZÇĞİÖŞÜ])>(?=[\s\.,;:\?!]|$)", '"'), # OCR 'kelime>' -> 'kelime"' (misread close quote)
-    (r"\s+[<>]\s+", " "),                       # Standalone stray < or > noise
-    (r"''", '"'),                               # Double single quote -> double quote
+    (r"[«»]|<<|>>", '"'),
+    (rf"(?<=\s)<(?=[{_TR_A}])", '"'),
+    (rf"(?<=[{_TR_A}])>(?=[\s\.,;:\?!]|$)", '"'),
+    (r"\s+[<>]\s+", " "),
+    (r"''", '"'),
     (r"[\u2018\u2019\u201A\u201B]", "'"),
     (r"[\u201C\u201D\u201E\u201F]", '"'),
-    (r"[\u2013\u2014\u2015]", "—"),            # en-dash, em-dash, horizontal bar -> em-dash
+    (r"[\u2013\u2014\u2015]", "—"),
 
-    # OCR misread quotation marks
+    # OCR misread quotation marks (strictly in dialogue context, never breaking numbered lists or parentheses)
     (r"[,;:\.]*\s*[29]\)\s*(?=(?:dedi|diye|demi|sordu|fısıldadı|mırıldandı)\b)", '," '),
-    (r"[\.;:\'\*\_]+\s*[29]\)\s*(?=[A-ZÇĞİÖŞÜ])", '." '),
-    (r"([a-zçğıöşü])\s*[29]\)\s*(?=[A-ZÇĞİÖŞÜ])", r'\1." '),
+    (rf"[\.;:\'\*\_]+\s*[29]\)\s*(?=[{_TR_U}])", '." '),
+    (rf"([{_TR_L}])\s*[29]\)\s*(?=[{_TR_U}])", r'\1." '),
     (r"[,;:]+\s*[29]\)", ',"'),
-    (r"\s*[29]\)", '"'),
-    (r"(\?+)\s*\)", r'\1"'),
     (r"\(\(\s*['\"]?", '"'),
     (r"K[\(<]\s*['\"]?", '"'),
     (r"\(C['\"]\s*", '"'),
-    (r"\(6\s*(?=[0-9A-ZÇĞİÖŞÜ])", '"'),
-    (r"(?<=\s)c(?=[A-ZÇĞİÖŞÜ][a-zçğıöşü]+[\?!])", '"'),
+    (rf"\(6\s*(?=[0-9{_TR_U}])", '"'),
+    (rf"(?<=\s)c(?=[{_TR_U}][{_TR_L}]+[\?!])", '"'),
 
-    (r"\s*([,;:\.!?])", r"\1"),                # Remove space before punctuation
-    (r"([,;:])([^\s\d\"'\)—])", r"\1 \2"),      # Ensure space after punctuation
-    (r"\s+—\s+", " — "),                       # Normalize dash spacing
-    (r"^[-–—]\s*", "— "),                      # Dialogue dash at line start
-    (r"\s*\.\.\.\s*", "... "),                 # Normalize ellipsis spacing
+    # Clean punctuation spacing
+    (r"\s*([,;:\.!?])", r"\1"),
+    (r"([,;:])([^\s\d\"'\)—])", r"\1 \2"),
+    (r'([\.!\?,;])"(?=[' + _TR_A + '])', r'\1" '),
+    (r"\s+—\s+", " — "),
+    (r"^[-–—]\s*", "— "),
+    (r"\s*\.\.\.\s*", "... "),
     (r"\.\.\.\s+([\"”\'])", r"...\1"),
 ]
 
+# Pre-compile all OCR regexes once at import time
+COMPILED_OCR_REPLACEMENTS: List[Tuple[Pattern, str]] = [
+    (re.compile(pat), rep) for pat, rep in _RAW_OCR_REPLACEMENTS
+]
+
+# Backwards-compatible alias
+OCR_REPLACEMENTS = _RAW_OCR_REPLACEMENTS
+
 # Common Turkish words split by stray spaces or bad line breaks
-KNOWN_WORD_SPLITS = [
+KNOWN_WORD_SPLITS: List[Tuple[str, str]] = [
     (r"\bbu\s+landırır\b", "bulandırır"),
     (r"\bdaya\s+namaz\b", "dayanamaz"),
     (r"\bse\s+kiz\b", "sekiz"),
@@ -480,44 +531,137 @@ KNOWN_WORD_SPLITS = [
     (r"\bBir\s*\n\s*Pazar\s+günü\b", "Bir Pazar günü"),
 ]
 
+COMPILED_WORD_SPLITS: List[Tuple[Pattern, str]] = [
+    (re.compile(pat, re.IGNORECASE), rep) for pat, rep in KNOWN_WORD_SPLITS
+]
+
+# Pre-compiled helper regexes used in hot paths
+_RE_GURMUKHI = re.compile(r"[\u0A00-\u0A7F]")
+_RE_EXOTIC_NOISE = re.compile(
+    r"[\u0900-\u0DFF\u0530-\u058F\u0F00-\u109F\u1200-\u137F\u1780-\u17FF\u0250-\u02AF\u036E\u036F\u25A0-\u27BF]"
+)
+_RE_CAP_O = re.compile(rf"\b[{_TR_A}]+O[{_TR_L}]+\b")
+_RE_PERIOD_AS_COMMA = re.compile(rf"\b([{_TR_A}]{{2,}})\.\s+([{_TR_L}]{{3,}})\b")
+_RE_VERB_BOUNDARY = re.compile(
+    rf"\b((?:[{_TR_A}]{{2,}}?(?:"
+    r"yorduk|yordular|yordu|yormuş|yorsunuz|yorsanız|yordum|"
+    r"mıştı|mişti|muştu|müştü|mıştık|miştik|muştuk|müştük|"
+    r"caktır|cektir|maktadır|mektedir|acaktır|ecektir|"
+    r"irdim|erdim|ırdım|urdum|ürdüm|irdi|erdi|ırdı|urdu|ürdü|irdiler|erdiler|"
+    r"dim|dım|dum|düm|tim|tım|tum|tüm|"
+    r"dik|dık|duk|dük|tik|tık|tuk|tük|"
+    r"di|dı|du|dü|ti|tı|tu|tü|"
+    r"iyorlar|ıyorlar|üyorlar|uyorlar|diler|dılar|dular|düler|"
+    r"iyor|ıyor|üyor|uyor|arlar|erler|"
+    r"erse|arsa|mezse|mazsa|miş|mış|muş|müş|"
+    rf"erkekti)|doğrusu|tabii|böyle))([{_TR_U}][{_TR_L}]{{2,}})\b"
+)
+_RE_MULTI_SPACE = re.compile(r"[ \t]{2,}")
+
+# Dehyphenation regexes (including circumflex vowels âîû and Unicode hyphens; NEVER touching em-dash '—' in prose!)
+_RE_DEHYPH_NL = re.compile(rf"([{_TR_A}]+)[ \t]*[-\xad\u2010\u2011–·•][ \t]*\n[ \t]*([{_TR_A}]+)")
+_RE_DEHYPH_WS = re.compile(rf"([{_TR_A}]+)[ \t]*[-\xad\u2010\u2011·•][ \t]+([{_TR_L}]+)")
+_RE_DEHYPH_WS_CAPS = re.compile(rf"([{_TR_U}]{{2,}})[ \t]*[-\xad\u2010\u2011·•][ \t]+([{_TR_U}]{{2,}})")
+
+# Split word healing regexes
+_RE_APOS_SPACE_1 = re.compile(rf"(?<=[{_TR_A}])[ \t]*['’][ \t]*([{_TR_A}]+)")
+_RE_APOS_SPACE_2 = re.compile(rf"\b(['’])[ \t]*([{_TR_A}]+)")
+_RE_BROKEN_HYPHEN_WS = re.compile(rf"(?<=[{_TR_A}])[ \t]*[-\xad\u2010\u2011·•][ \t]+([{_TR_L}]+)")
+_RE_SINGLE_LETTER_RUN = re.compile(rf"\b[{_TR_A}](?:[ \t]+[{_TR_A}]){{2,}}\b")
+_RE_DETACHED_SUFFIX = re.compile(rf"\b([{_TR_A}]{{3,}})[ \t]+(sını|sini|tirdi|türdü|tırdı|turdu|seltti|reltti|rarak|rerek)\b")
+_RE_STRANDED_LOWER_CHAR = re.compile(r"(?<!['’])\b([a-np-zçğıöşüâîû])[ \t]+([a-zçğıöşüâîû]{2,})\b")
+_RE_STRANDED_APOS_CHAR = re.compile(rf"(?<!['’])\b([A-NP-ZÇĞİÖŞÜ])[ \t]+([{_TR_L}]{{2,}}['’][{_TR_L}]+)\b")
+_RE_STRANDED_MID_CONS = re.compile(rf"\b([{_TR_A}]{{2,}})[ \t]+([bcçdfgğhjklmnprsştvyzBCÇDFGĞHJKLMNPRSŞTVYZ])[ \t]+([{_TR_A}]{{2,}})\b")
+_RE_TRAILING_POSS = re.compile(rf"\b([{_TR_A}]{{3,}})[ \t]+([IİıiUÜuü])[ \t]+([mMkKnN])\b")
+_RE_TRAILING_VERB = re.compile(rf"\b([{_TR_A}]{{3,}}d[ıiueü]|malıy[ıi]|meliy[iı])[ \t]+([mnk])\b")
+_RE_SPACE_BEFORE_PUNCT = re.compile(r"[ \t]+([,\.;:!\?])")
+
+# Line classifier regexes
+_RE_PAGE_NUM = re.compile(r"^[-–—_=\*•~·\[\(\s]*\d{1,4}[-–—_=\*•~·\]\)\.\s]*$")
+_RE_ROMAN = re.compile(r"^[ivxcdm]+$")
+_RE_FORMA_SIG = re.compile(r"\b\d{1,4}\s*[\/\\]\s*\d{1,3}\b")
+_RE_TOC_DOTS = re.compile(r"\.{3,}\s*\d+$")
+_RE_ORNAMENT = re.compile(r"^[\s§\*•~♦—\-_=\'\"]{1,10}$")
+_RE_PRINTER_META = re.compile(r"\bxxx[ivxlcdmı1u]*\s*=", re.IGNORECASE)
+_RE_PRINTER_META_2 = re.compile(r"^s?\d+\s*['\"]\s*[ivxlcdmı1u\s=]+\d+$", re.IGNORECASE)
+_RE_CTRL_PREFIX = re.compile(r"^[\!A-Za-z0-9\s]{0,5}[\x00-\x1f]")
+_RE_LETTERS = re.compile(rf"[{_TR_A}]")
+_RE_VOWELS = re.compile(r"[aeıioöuüâîûAEIİOÖUÜÂÎÛ]")
+_RE_TRAILING_ROMAN = re.compile(r",\s*[ivxlcdmı1u]{1,6}\s*[·•\.]*$", re.IGNORECASE)
+_RE_TRAILING_COMMA = re.compile(r",\s*$")
+
 # Patterns for compound hyphenated words that should PRESERVE hyphens
 COMPOUND_PREFIXES = {
     "sosyo", "psiko", "fiziko", "biyo", "morfo", "etno", "makro", "mikro",
     "oto", "tele", "antrop", "termo", "aristo", "türk", "islam", "osmanlı",
-    "arap", "avrupa", "asya", "batı", "doğu", "kuzey", "güney"
+    "arap", "avrupa", "asya", "batı", "doğu", "kuzey", "güney", "yarı",
+    "alt", "üst", "ön", "arka", "orta", "dış", "iç"
 }
 
 
 class TextCleaner:
     def __init__(self):
         self.repeated_headers: Set[str] = set()
+        self._repeated_headers_fuzzy: List[str] = []
+
+    def learn_repeated_headers(self, margin_lines_per_page: List[List[str]], total_pages: int) -> None:
+        """
+        Learns recurring running headers and footers across the book (e.g. book title on even pages,
+        author name or noisy OCR variants like 'Test Gerrltsen' on odd pages).
+        """
+        self.repeated_headers.clear()
+        self._repeated_headers_fuzzy.clear()
+
+        if total_pages < 6:
+            return
+
+        # Count fuzzy-normalized candidate strings (min 4 chars)
+        clusters: List[Tuple[str, int]] = []  # (canonical_fuzzy, count)
+        for page_lines in margin_lines_per_page:
+            seen_on_page = set()
+            for ln in page_lines:
+                s = ln.strip()
+                if not s or len(s) > 75 or self.is_likely_page_number(s):
+                    continue
+                fz = _ascii_fuzzy(s)
+                if len(fz) < 4:
+                    continue
+                matched_idx = None
+                for idx, (canon, cnt) in enumerate(clusters):
+                    if canon == fz or (abs(len(canon) - len(fz)) <= 4 and SequenceMatcher(None, canon, fz).ratio() >= 0.72):
+                        matched_idx = idx
+                        break
+                if matched_idx is not None:
+                    if matched_idx not in seen_on_page:
+                        canon, cnt = clusters[matched_idx]
+                        clusters[matched_idx] = (canon, cnt + 1)
+                        seen_on_page.add(matched_idx)
+                else:
+                    clusters.append((fz, 1))
+                    seen_on_page.add(len(clusters) - 1)
+
+        min_occurrences = max(4, int(total_pages * 0.08))
+        for canon, cnt in clusters:
+            if cnt >= min_occurrences:
+                self.repeated_headers.add(canon)
+                self._repeated_headers_fuzzy.append(canon)
 
     def normalize_unicode(self, text: str) -> str:
         """Normalizes Unicode characters into standard NFC form and fixes decomposed diacritics & non-Latin OCR glyphs."""
         if not text:
             return ""
-        # 1. Map publisher font encoding flaws where Latin characters were mapped to Ethiopic Unicode codepoints (\u12e3-\u130d)
-        for char, rep in ETHIOPIC_PDF_CHAR_MAP.items():
-            text = text.replace(char, rep)
-
-        # Map specific OCR glyph corruptions from exotic scripts to Turkish characters
-        text = text.replace("\u0957", "ğ")  # Devanagari gravity mark used as ğ (olduॗu -> olduğu)
-        text = re.sub(r"[\u0A00-\u0A7F]", "Ğ", text)  # Gurmukhi letters used for Ğ (ÇOCUKLUਲ਼UM -> ÇOCUKLUĞUM)
-
-        # 2. Strip exotic non-Latin noise characters (All Indic scripts \u0900-\u0DFF, Tibetan, Ethiopic, Khmer, etc.)
-        text = re.sub(r"[\u0900-\u0DFF\u0530-\u058F\u0F00-\u109F\u1200-\u137F\u1780-\u17FF\u0250-\u02AF\u036E\u036F\u25A0-\u27BF]", "", text)
-
-        # 3. NFC normalizes combining accents like s + ¸ into ş
-        text = unicodedata.normalize("NFC", text)
-        return text
+        text = text.translate(_ETHIOPIC_TRANS)
+        text = text.replace("\u0957", "ğ")
+        text = _RE_GURMUKHI.sub("Ğ", text)
+        text = _RE_EXOTIC_NOISE.sub("", text)
+        return unicodedata.normalize("NFC", text)
 
     def clean_ocr_errors(self, text: str) -> str:
         """Fixes common OCR recognition artifacts, ligatures, and Turkish vowel harmony distortions."""
-        for pattern, replacement in OCR_REPLACEMENTS:
-            text = re.sub(pattern, replacement, text)
+        for regex, replacement in COMPILED_OCR_REPLACEMENTS:
+            text = regex.sub(replacement, text)
 
         # Capital 'O' in lowercase words (Turkish vowel harmony correction)
-        # e.g., 'teşekkOr' -> 'teşekkür', 'ÇOnkü' -> 'Çünkü', 'sOrer' -> 'sürer', 'mahkOm' -> 'mahkûm'
         def fix_capital_o(m):
             word = m.group(0)
             idx = word.find("O")
@@ -532,125 +676,92 @@ class TextCleaner:
                 rep = "ü" if has_front else "u"
             return word.replace("O", rep)
 
-        text = re.sub(r"\b[a-zçğıöşüA-ZÇĞİÖŞÜ]+O[a-zçğıöşü]+\b", fix_capital_o, text)
+        text = _RE_CAP_O.sub(fix_capital_o, text)
 
-        # Comma misread as period in non-sentence lists / sequences
-        # e.g., 'şiddet. ölüm, acı çekme' -> 'şiddet, ölüm, acı çekme'
+        # Comma misread as period in non-sentence lists (respecting expanded Turkish abbreviations)
         def fix_period_as_comma(m):
             w1 = m.group(1)
             w2 = m.group(2)
-            if w1.lower() in TURKISH_ABBREVIATIONS:
+            if turkish_lower(w1) in TURKISH_ABBREVIATIONS:
                 return m.group(0)
-            # If followed by lowercase word without verb/sentence break
             return f"{w1}, {w2}"
 
-        text = re.sub(r"\b([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]{2,})\.\s+([a-zçğıöşü]{3,})\b", fix_period_as_comma, text)
-
-        # Period misread as comma after finite verbs before a capitalized sentence starter
-        # e.g., 'gelenekselleşmiştir, Bazı kişiler' -> 'gelenekselleşmiştir. Bazı kişiler'
-        finite_verb_suffix = re.compile(
-            r"(?:miştir|mıştır|muştur|müştür|di|dı|du|dü|ti|tı|tu|tü|mektedir|maktadır|cektir|caktır|yordu|yormuş|malıydı|meliydi)$",
-            re.IGNORECASE
-        )
-        def fix_comma_before_capital(m):
-            w_before = m.group(1)
-            w_after = m.group(2)
-            if finite_verb_suffix.search(w_before):
-                return f"{w_before}. {w_after}"
-            return m.group(0)
-
-        text = re.sub(r"\b([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]{3,}),\s+([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})\b", fix_comma_before_capital, text)
+        text = _RE_PERIOD_AS_COMMA.sub(fix_period_as_comma, text)
 
         # Repair merged sentence boundaries where a verb is fused with the following capitalized word without a period
-        # e.g., 'boşaltıyordukUzun' -> 'boşaltıyorduk. Uzun', 'yatabilirdiŞilteyi' -> 'yatabilirdi. Şilteyi', 'ediyorlarEh' -> 'ediyorlar. Eh'
-        verb_boundary_pattern = re.compile(
-            r"\b((?:[a-zçğıöşüA-ZÇĞİÖŞÜ]{2,}?(?:"
-            r"yorduk|yordular|yordu|yormuş|yorsunuz|yorsanız|yordum|"
-            r"mıştı|mişti|muştu|müştü|mıştık|miştik|muştuk|müştük|"
-            r"caktır|cektir|maktadır|mektedir|acaktır|ecektir|"
-            r"irdim|erdim|ırdım|urdum|ürdüm|irdi|erdi|ırdı|urdu|ürdü|irdiler|erdiler|"
-            r"dim|dım|dum|düm|tim|tım|tum|tüm|"
-            r"dik|dık|duk|dük|tik|tık|tuk|tük|"
-            r"di|dı|du|dü|ti|tı|tu|tü|"
-            r"iyorlar|ıyorlar|üyorlar|uyorlar|diler|dılar|dular|düler|"
-            r"iyor|ıyor|üyor|uyor|arlar|erler|"
-            r"erse|arsa|mezse|mazsa|miş|mış|muş|müş|"
-            r"erkekti)|doğrusu|tabii|böyle))([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})\b"
-        )
-        text = verb_boundary_pattern.sub(r"\1. \2", text)
+        text = _RE_VERB_BOUNDARY.sub(r"\1. \2", text)
 
-        # Collapse any multiple spaces introduced by stripped noise/sluglines
-        text = re.sub(r"[ \t]{2,}", " ", text)
-
+        # Collapse multiple spaces
+        text = _RE_MULTI_SPACE.sub(" ", text)
         return text
 
     def heal_split_words(self, text: str) -> str:
         """
         Repairs Turkish words split by unintended whitespace, faulty font kerning, or broken line-wraps.
-        e.g., 'bu landırır' -> 'bulandırır', 'se kiz' -> 'sekiz', 'yüzü nü' -> 'yüzünü'
+        Preserves em-dashes (—) and valid single-letter labels like 'A sınıfı'.
         """
         if not text:
             return ""
 
-        # Step 0: Normalize whitespace around apostrophes so possessive suffixes attach cleanly
-        text = re.sub(r"(?<=[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])[ \t]*['’][ \t]*([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]+)", r"'\1", text)
-        text = re.sub(r"\b(['’])[ \t]*([a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]+)", r"\1\2", text)
+        # Step 0: Normalize whitespace around apostrophes
+        text = _RE_APOS_SPACE_1.sub(r"'\1", text)
+        text = _RE_APOS_SPACE_2.sub(r"\1\2", text)
 
-        # Step 1: Broken hyphen with spaces around it: e.g. 'son - raki' -> 'sonraki', 'baş · ladım' -> 'başladım'
-        text = re.sub(r"(?<=[a-zçğıöşüA-ZÇĞİÖŞÜ])[ \t]*[-–—\xad·•][ \t]+([a-zçğıöşüA-ZÇĞİÖŞÜ]+)", r"\1", text)
+        # Step 1: Broken ASCII/soft hyphen with spaces around it (NEVER touching em-dash '—'!)
+        text = _RE_BROKEN_HYPHEN_WS.sub(r"\1", text)
 
         # Step 2: Specific known splits
-        for pattern, rep in KNOWN_WORD_SPLITS:
-            text = re.sub(pattern, rep, text, flags=re.IGNORECASE)
+        for regex, rep in COMPILED_WORD_SPLITS:
+            text = regex.sub(rep, text)
 
-        # Step 3: General rule for runs of 3+ single letters (any case):
-        # e.g. 'Y İ N E' -> 'YİNE', 'B Ö L Ü M' -> 'BÖLÜM', 'i l k' -> 'ilk', 'g e l' -> 'gel'
-        def merge_single_letters(m):
-            return "".join(m.group(0).split())
-        text = re.sub(r"\b[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ](?:[ \t]+[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]){2,}\b", merge_single_letters, text)
+        # Step 3: Runs of 3+ single letters (e.g. 'Y İ N E' -> 'YİNE', 'b i z i m' -> 'bizim')
+        text = _RE_SINGLE_LETTER_RUN.sub(lambda m: "".join(m.group(0).split()), text)
 
-        # Step 4: Impossible standalone Turkish suffixes when detached from preceding root
-        # e.g., 'istifa sını' -> 'istifasını', 'birleş tirdi' -> 'birleştirdi'
-        text = re.sub(r"\b([a-zçğıöşüA-ZÇĞİÖŞÜ]{3,})[ \t]+(sını|sini|tirdi|türdü|tırdı|turdu|seltti|reltti|rarak|rerek)\b", r"\1\2", text)
+        # Step 4: Impossible standalone Turkish suffixes detached from root
+        text = _RE_DETACHED_SUFFIX.sub(r"\1\2", text)
 
-        # Step 5: General rule for single letters stranded before word (excluding 'o'/'O' which is a Turkish pronoun):
-        # e.g. 'E sra'm' -> 'Esra'm', 'k ader' -> 'kader', 'ç are' -> 'çare'
-        text = re.sub(r"(?<!['’])\b([a-np-zA-NP-ZçğıöşüÇĞİÖŞÜ])[ \t]+([a-zçğıöşü]{2,})\b", r"\1\2", text)
+        # Step 5: Single lowercase letter (excluding 'o') or uppercase before apostrophized word (e.g. "E sra'm" -> "Esra'm")
+        text = _RE_STRANDED_LOWER_CHAR.sub(r"\1\2", text)
+        text = _RE_STRANDED_APOS_CHAR.sub(r"\1\2", text)
 
-        # Step 6: General rule for single consonants stranded inside words:
-        # e.g. 'HAS R ET' -> 'HASRET'
-        text = re.sub(r"\b([a-zçğıöşüA-ZÇĞİÖŞÜ]{2,})[ \t]+([bcçdfgğhjklmnprsştvyzBCÇDFGĞHJKLMNPRSŞTVYZ])[ \t]+([a-zçğıöşüA-ZÇĞİÖŞÜ]{2,})\b", r"\1\2\3", text)
+        # Step 6: Single consonants stranded inside words (e.g. 'HAS R ET' -> 'HASRET')
+        text = _RE_STRANDED_MID_CONS.sub(r"\1\2\3", text)
 
-        # Step 7: Trailing 1st/2nd/3rd person possessive/case single letters:
-        # e.g. 'VATAN I M' -> 'VATANIM', 'nerdes i n' -> 'nerdesin'
-        text = re.sub(r"\b([a-zçğıöşüA-ZÇĞİÖŞÜ]{3,})[ \t]+([IİıiUÜuü])[ \t]+([mMkKnN])\b", r"\1\2\3", text)
+        # Step 7: Trailing possessive/case single letters (e.g. 'VATAN I M' -> 'VATANIM')
+        text = _RE_TRAILING_POSS.sub(r"\1\2\3", text)
 
-        # Step 8: Trailing verbal suffixes e.g. 'açmamalıydı m' -> 'açmamalıydım'
-        text = re.sub(r"\b([a-zçğıöşüA-ZÇĞİÖŞÜ]{3,}d[ıiueü]|malıy[ıi]|meliy[iı])[ \t]+([mnk])\b", r"\1\2", text)
+        # Step 8: Trailing verbal suffixes (e.g. 'açmamalıydı m' -> 'açmamalıydım')
+        text = _RE_TRAILING_VERB.sub(r"\1\2", text)
 
-        # Step 9: Strip accidental whitespace before punctuation:
-        text = re.sub(r"[ \t]+([,\.;:!\?])", r"\1", text)
-        text = re.sub(r"[ \t]{2,}", " ", text)
+        # Step 9: Strip accidental whitespace before punctuation
+        text = _RE_SPACE_BEFORE_PUNCT.sub(r"\1", text)
+        text = _RE_MULTI_SPACE.sub(" ", text)
 
         return text
 
     def is_likely_page_number(self, line: str) -> bool:
-        """Determines if a single line is just a page number (e.g. '14', '- 25 -', '[ 42 ]', 'vuı ·', 'Vll', 'xı', 'x')."""
+        """Determines if a single line is just a page number (e.g. '14', '- 25 -', '[ 42 ]', 'iv', 'XII')."""
         s = line.strip()
         if not s:
             return False
-        # Matches numbers with optional dashes, underscores, dots, or brackets
-        if re.match(r"^[-–—_=\*•~·\[\(\s]*\d{1,4}[-–—_=\*•~·\]\)\.\s]*$", s):
+        if _RE_PAGE_NUM.match(s):
             return True
-        # Roman numerals e.g. 'iv', 'VII', 'Vll', 'IX', 'x', 'xı', 'vuı ·'
-        # Normalizes Turkish dotless ı -> i, lowercase l / 1 -> i, u -> ii, strips middle dots & ornaments
-        s_roman = s.lower().replace("·", "").replace("•", "").replace("ı", "i").replace("l", "i").replace("1", "i").replace("u", "ii").replace(" ", "").replace("-", "")
-        if re.match(r"^[ivxcdm]+$", s_roman) and 1 <= len(s_roman) <= 8:
+        s_roman = (
+            s.lower()
+            .replace("·", "").replace("•", "")
+            .replace("ı", "i").replace("l", "i")
+            .replace("1", "i").replace("u", "ii")
+            .replace(" ", "").replace("-", "")
+        )
+        if _RE_ROMAN.match(s_roman) and 1 <= len(s_roman) <= 8:
             return True
         return False
 
     def is_likely_header_footer(self, line: str, book_title: Optional[str] = None, author: Optional[str] = None) -> bool:
-        """Determines if a line is a running header or footer that shouldn't appear in body text."""
+        """
+        Determines if a line is a running header or footer using exact checks,
+        book-wide learned repeated headers, and fuzzy similarity (catches OCR variants like 'Test Gerrltsen').
+        """
         s = line.strip()
         if not s or len(s) > 100:
             return False
@@ -658,89 +769,89 @@ class TextCleaner:
         if self.is_likely_page_number(s):
             return True
 
-        # Publisher forma signatures at bottom of print sheets (e.g. "Sançez'in Çocukları 81/6", "saoçezio ocokları 225/15", "sançezln çocuklan 389/24", "17/2")
-        if re.search(r"\b\d{1,4}\s*[\/\\]\s*\d{1,3}\b", s) and len(s) < 55:
+        # Publisher forma signatures at bottom of print sheets (e.g. "Sançez'in Çocukları 81/6")
+        if _RE_FORMA_SIG.search(s) and len(s) < 55:
             return True
 
-        # Footer lines like author signature or author + roman numeral at page bottom e.g. 'Oscar Lewis vuı ·'
+        s_fz = _ascii_fuzzy(s)
+        if not s_fz:
+            return False
+
+        # 1. Check against learned book-wide repeated headers (fuzzy match >= 0.72)
+        if self._repeated_headers_fuzzy and len(s) <= 75:
+            for rh in self._repeated_headers_fuzzy:
+                if s_fz == rh or (abs(len(s_fz) - len(rh)) <= 4 and SequenceMatcher(None, s_fz, rh).ratio() >= 0.72):
+                    return True
+
+        # 2. Check against book_title and author (including parts split by ' - ')
+        candidates = []
+        if book_title:
+            candidates.append(book_title)
+            if " - " in book_title:
+                candidates.extend(book_title.split(" - "))
+        if author:
+            candidates.append(author)
+
+        for cand in candidates:
+            c_fz = _ascii_fuzzy(cand)
+            if len(c_fz) < 4:
+                continue
+            # Exact containment in either direction when line is short (fixes "Author - Title" vs "Title"!)
+            if (c_fz in s_fz or s_fz in c_fz) and len(s_fz) >= 4 and len(s) <= max(len(cand) + 15, 65):
+                # Avoid deleting genuine long body sentences that happen to contain a short 4-char word
+                if len(s_fz) <= len(c_fz) + 10 and (len(s_fz) / max(len(c_fz), 1)) >= 0.45:
+                    return True
+            # Fuzzy match for OCR-damaged author/title headers (e.g. "Î®M Gerrrtten", "Te** Gerrit*en")
+            if abs(len(s_fz) - len(c_fz)) <= 5 and SequenceMatcher(None, s_fz, c_fz).ratio() >= 0.62:
+                return True
+
+        # Footer lines like author + roman numeral e.g. 'Oscar Lewis vuı ·'
         if author:
             auth_lower = turkish_lower(author).strip()
             s_lower_raw = turkish_lower(s).strip()
             if auth_lower and auth_lower in s_lower_raw and len(s_lower_raw) <= len(auth_lower) + 12:
-                # If followed by roman numeral or dot
                 rem = s_lower_raw.replace(auth_lower, "").strip()
                 if not rem or self.is_likely_page_number(rem):
                     return True
 
-        s_lower = turkish_lower(s)
-        s_clean = re.sub(r"[^\w\s]", "", s_lower).strip()
-
-        if book_title:
-            bt_clean = re.sub(r"[^\w\s]", "", turkish_lower(book_title)).strip()
-            if bt_clean and bt_clean in s_clean and len(s_clean) < len(bt_clean) + 15:
-                return True
-
-        if author:
-            auth_clean = re.sub(r"[^\w\s]", "", turkish_lower(author)).strip()
-            if auth_clean and auth_clean in s_clean and len(s_clean) < len(auth_clean) + 15:
-                return True
-
         return False
 
     def is_likely_garbage_line(self, line: str) -> bool:
-        """
-        Detects OCR noise lines typically caused by illustrations, diagrams, publisher imprint noise,
-        or decorative graphics (e.g. '!A\x06\x07i vıc: ni:: eyayınlarıiB.....tb', 'QR\\S. ,.;- \"\" -.:3\'').
-        """
+        """Detects OCR noise lines caused by illustrations, diagrams, or decorative graphics."""
         s = line.strip()
         if not s:
             return False
 
-        # Page numbers and TOC dot leaders are not garbage
         if self.is_likely_page_number(s):
             return False
-        if re.search(r"\.{3,}\s*\d+$", s):
+        if _RE_TOC_DOTS.search(s):
             return False
-
-        # Standalone ornament lines (§, •, *, ~, ---, quotes)
-        if re.match(r"^[\s§\*•~♦—\-_=\'\"]{1,10}$", s):
+        if _RE_ORNAMENT.match(s):
             return True
-
-        # Printer metadata / scan batch separation marks e.g. "s20 ' xxxı = 552"
-        if re.search(r"\bxxx[ivxlcdmı1u]*\s*=", s, re.IGNORECASE) or re.match(r"^s?\d+\s*['\"]\s*[ivxlcdmı1u\s=]+\d+$", s, re.IGNORECASE):
+        if _RE_PRINTER_META.search(s) or _RE_PRINTER_META_2.match(s):
             return True
-
-        # Standalone single letters on their own line (e.g. stray 'k', 'l', 'v')
         if len(s) == 1 and not s.isdigit():
             return True
-
-        # Illustration captions / image indicator labels (e.g. 'Görsel', 'Resim', 'Şekil')
         if s.lower() in ("görsel", "resim", "şekil", "fotoğraf"):
             return True
-
-        # Publisher imprint scanned noise lines e.g. '!A\x06\x07i', 'vıc: ni:: eyayınlarıiB'
-        if re.match(r"^[\!A-Za-z0-9\s]{0,5}[\x00-\x1f]", s):
+        if _RE_CTRL_PREFIX.match(s):
             return True
 
-        letters = re.findall(r"[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ]", s)
+        letters = _RE_LETTERS.findall(s)
         total_len = len(s)
 
-        # 1. Pure symbol / punctuation noise without any letters
         if len(letters) == 0:
             return True
 
-        # 2. Extreme symbol ratio (symbols / punctuation far outweighing letters)
         ratio = len(letters) / total_len
         if total_len >= 3 and ratio < 0.40:
             if re.search(r"[\\/_;:,\.]{2,}|[\\/]|--\.\.|:\s*[A-Z]", s) or len(letters) <= 2:
                 return True
 
-        # 3. Short nonsense noise snippets (<= 15 chars with <= 2 letters and mixed symbols)
         if total_len <= 15 and len(letters) <= 2 and re.search(r"[-–—_=\\/\.:;,\'\"!§\*~]", s):
             return True
 
-        # 4. Stray OCR consonant codes / words with no vowels
-        has_vowel = bool(re.search(r"[aeıioöuüAEIİOÖUÜ]", s))
+        has_vowel = bool(_RE_VOWELS.search(s))
         if not has_vowel and len(letters) >= 3 and not (s.isupper() and len(letters) <= 4):
             return True
 
@@ -748,44 +859,54 @@ class TextCleaner:
 
     def dehyphenate(self, text: str) -> str:
         """
-        Reconstructs words broken across line wraps by a hyphen, soft-hyphen (\xad), or middle dot (·/•).
-        Example: 'öğren-\n ciler' -> 'öğrenciler', 'baş·\n ladım' -> 'başladım', 'son - raki' -> 'sonraki'
-        Preserves true compound words like 'Türk-\n İslam' -> 'Türk-İslam'
+        Reconstructs Turkish words broken across line wraps by a hyphen, soft-hyphen (\xad),
+        Unicode hyphen (\u2010/\u2011), or middle dot (·/•), including circumflex vowels (âîû).
+        Preserves legitimate compound words (sosyo-ekonomik, Türk-İslam) and em-dashes (—).
         """
+        if not text:
+            return ""
+
         def merge_hyphen(match):
             word1 = match.group(1)
             word2 = match.group(2)
-            
-            # Check if this is a compound word that should keep its hyphen
-            if word1.lower() in COMPOUND_PREFIXES:
+
+            if turkish_lower(word1) in COMPOUND_PREFIXES:
                 return f"{word1}-{word2}"
             if word1.isupper() and word2.isupper() and len(word1) > 1 and len(word2) > 1:
                 return f"{word1}-{word2}"
             if word1[0].isupper() and word2[0].isupper():
                 return f"{word1}-{word2}"
-                
-            # Normal word broken across line: merge without hyphen
+            # Never glue a lowercase prefix onto a Title-Case token (e.g. 'oldu-\nSk' footer artifact)
+            if word1[-1].islower() and word2[0].isupper():
+                return match.group(0)
             return f"{word1}{word2}"
 
-        # Match word ending with hyphen, soft-hyphen, or middle dot across newline
-        pattern_nl = r"([a-zçğıöşüA-ZÇĞİÖŞÜ]+)\s*[-–—\xad·•]\s*\n\s*([a-zçğıöşüA-ZÇĞİÖŞÜ]+)"
-        text = re.sub(pattern_nl, merge_hyphen, text)
+        # 1. Across explicit newlines (includes '-', soft hyphen, en-dash at line break, bullets)
+        text = _RE_DEHYPH_NL.sub(merge_hyphen, text)
 
-        # Match word ending with hyphen, soft-hyphen, or middle dot across any whitespace
-        pattern_ws = r"([a-zçğıöşüA-ZÇĞİÖŞÜ]+)\s*[-–—\xad·•]\s+([a-zçğıöşüA-ZÇĞİÖŞÜ]+)"
-        text = re.sub(pattern_ws, merge_hyphen, text)
+        # 2. Broken hyphen already flattened to whitespace (e.g. 'dükkâ- nı' -> 'dükkânı', 'son - raki' -> 'sonraki')
+        #    NEVER matches em-dash '—' so Turkish parentheticals '—yani ...—' stay intact!
+        text = _RE_DEHYPH_WS.sub(merge_hyphen, text)
+        text = _RE_DEHYPH_WS_CAPS.sub(merge_hyphen, text)
 
-        # Remove any lingering standalone soft hyphens
+        # 3. Remove any remaining soft hyphens (\xad) inside words
         text = text.replace("\xad", "")
         return text
 
-    def reconstruct_paragraphs(self, lines: List[str]) -> List[str]:
+    def reconstruct_paragraphs(
+        self,
+        lines: List[str],
+        trust_paragraph_breaks: bool = False,
+        preserve_chapter_numbers: Optional[Set[str]] = None,
+    ) -> List[str]:
         """
         Takes raw lines from a page or chapter and reconstructs flowing paragraphs.
-        Distinguishes between paragraph continuation and new paragraphs (dialogue, headings, etc.).
+        When trust_paragraph_breaks=True (geometry/TSV input where empty lines mark true paragraphs),
+        single line breaks are joined within a paragraph instead of falsely splitting on every period+capital.
         """
         paragraphs: List[str] = []
         current_p: List[str] = []
+        keep_nums = preserve_chapter_numbers or set()
 
         for line in lines:
             stripped = line.strip()
@@ -795,44 +916,49 @@ class TextCleaner:
                     current_p = []
                 continue
 
-            # Check if this line is a page number
-            if self.is_likely_page_number(stripped):
+            is_preserved_chap_num = stripped in keep_nums
+
+            if not is_preserved_chap_num and self.is_likely_page_number(stripped):
                 continue
 
-            # Filter out illustration OCR garbage noise and standalone ornament lines
-            if self.is_likely_garbage_line(stripped):
+            if not is_preserved_chap_num and self.is_likely_garbage_line(stripped):
                 if current_p:
                     paragraphs.append(" ".join(current_p))
                     current_p = []
                 continue
 
-            # Detect short standalone heading / title lines (e.g. 'SEVDA', 'BÖLÜM 1', 'YUSUF')
-            upper_chars = len([c for c in stripped if c.isupper()])
-            lower_chars = len([c for c in stripped if c.islower()])
+            if is_preserved_chap_num:
+                if current_p:
+                    paragraphs.append(" ".join(current_p))
+                    current_p = []
+                paragraphs.append(stripped)
+                continue
+
+            upper_chars = sum(1 for c in stripped if c.isupper())
+            lower_chars = sum(1 for c in stripped if c.islower())
             is_standalone_heading = (
                 (upper_chars >= 3 and lower_chars <= 2 and len(stripped) <= 60)
-                or re.match(r"^(?:bölüm|kısım|\d+\.|\w+\s+günü)\b", stripped, re.IGNORECASE)
+                or bool(re.match(r"^(?:bölüm|kısım|\d+\.|\w+\s+günü)\b", stripped, re.IGNORECASE))
             ) and not re.search(r"[\.!\?,;:]$", stripped)
 
             is_dialogue = stripped.startswith("—") or stripped.startswith("- ")
-            
+
             if is_standalone_heading:
                 if current_p:
                     paragraphs.append(" ".join(current_p))
                     current_p = []
-                # Clean any ornament dashes inside or around heading
                 clean_heading = re.sub(r"[-–—_]{2,}", " ", stripped)
                 clean_heading = re.sub(r"\s+", " ", clean_heading).strip()
                 if not clean_heading:
                     continue
 
                 can_merge = (
-                    paragraphs and
-                    len(paragraphs[-1]) <= 35 and
-                    paragraphs[-1].isupper() and
-                    not re.search(r"[\.!\?,;:]$", paragraphs[-1]) and
-                    not re.search(r"[\d,]", stripped) and
-                    not re.search(r"[\d,]", paragraphs[-1])
+                    paragraphs
+                    and len(paragraphs[-1]) <= 35
+                    and paragraphs[-1].isupper()
+                    and not re.search(r"[\.!\?,;:]$", paragraphs[-1])
+                    and not re.search(r"[\d,]", stripped)
+                    and not re.search(r"[\d,]", paragraphs[-1])
                 )
                 if can_merge:
                     paragraphs[-1] = f"{paragraphs[-1]} {clean_heading}"
@@ -845,63 +971,91 @@ class TextCleaner:
                 current_p.append(stripped)
             elif not current_p:
                 current_p.append(stripped)
+            elif trust_paragraph_breaks:
+                # Geometry/TSV already inserted blank lines between true paragraphs;
+                # keep lines inside the same paragraph together!
+                current_p.append(stripped)
             else:
                 prev_text = current_p[-1].strip()
-                prev_upper = len([c for c in prev_text if c.isupper()]) >= 3 and len([c for c in prev_text if c.islower()]) <= 2
+                prev_upper = sum(1 for c in prev_text if c.isupper()) >= 3 and sum(1 for c in prev_text if c.islower()) <= 2
                 ends_with_terminal = bool(re.search(r"[\.!\?…\"”']$", prev_text))
-                is_dialogue_start = stripped.startswith('"') or stripped.startswith('“') or stripped.startswith("—") or stripped.startswith("- ")
-                
-                if (ends_with_terminal or prev_upper or is_dialogue_start) and (stripped[0].isupper() or stripped[0].isdigit() or is_dialogue_start):
-                    # Likely new paragraph
+                is_dialogue_start = stripped.startswith(('"', '“', '—', '- '))
+
+                if (ends_with_terminal or prev_upper or is_dialogue_start) and (
+                    stripped[0].isupper() or stripped[0].isdigit() or is_dialogue_start
+                ):
                     paragraphs.append(" ".join(current_p))
                     current_p = [stripped]
                 else:
-                    # Paragraph continuation: join with a space
                     current_p.append(stripped)
 
         if current_p:
             paragraphs.append(" ".join(current_p))
 
-        # Final cleanup for each paragraph
+        # Final lightweight per-paragraph cleanup (no redundant full regex re-scan!)
         cleaned_paragraphs = []
         for p in paragraphs:
-            p = re.sub(r"\s+", " ", p).strip()
+            if p in keep_nums:
+                cleaned_paragraphs.append(p)
+                continue
+            p = _RE_MULTI_SPACE.sub(" ", p).strip()
             p = self.dehyphenate(p)
-            p = self.clean_ocr_errors(p)
             p = self.heal_split_words(p)
-            # Strip trailing stray roman numerals or page numbers
-            p = re.sub(r",\s*[ivxlcdmı1u]{1,6}\s*[·•\.]*$", ".", p, flags=re.IGNORECASE)
-            # Ensure paragraph does not end with a trailing comma
-            p = re.sub(r",\s*$", ".", p)
+            p = _RE_TRAILING_ROMAN.sub(".", p)
+            p = _RE_TRAILING_COMMA.sub(".", p)
+            # Clean leading dialogue dash if still ASCII
+            if p.startswith("- "):
+                p = "— " + p[2:]
             if p:
                 cleaned_paragraphs.append(p)
 
         return cleaned_paragraphs
 
-    def process_full_text(self, text: str, book_title: Optional[str] = None, author: Optional[str] = None) -> str:
-        """Runs the complete cleaning pipeline on raw text."""
+    def process_full_text(
+        self,
+        text: str,
+        book_title: Optional[str] = None,
+        author: Optional[str] = None,
+        trust_paragraph_breaks: bool = False,
+        preserve_chapter_numbers: Optional[Set[str]] = None,
+    ) -> str:
+        """Runs the complete cleaning pipeline on raw text in a single fast pass."""
+        if not text:
+            return ""
+        keep_nums = preserve_chapter_numbers or set()
+
         text = self.normalize_unicode(text)
+        # Dehyphenate BEFORE filtering/joining so cross-line broken words become whole words first
+        text = self.dehyphenate(text)
         text = self.clean_ocr_errors(text)
 
         lines = text.split("\n")
-        filtered_lines = [
-            l for l in lines 
-            if not self.is_likely_header_footer(l, book_title=book_title, author=author)
-            and not self.is_likely_garbage_line(l)
-        ]
+        filtered_lines = []
+        for l in lines:
+            s = l.strip()
+            if not s:
+                filtered_lines.append("")
+                continue
+            if s in keep_nums:
+                filtered_lines.append(s)
+                continue
+            if self.is_likely_header_footer(s, book_title=book_title, author=author):
+                continue
+            if self.is_likely_garbage_line(s):
+                continue
+            filtered_lines.append(l)
 
-        cleaned_lines = [self.heal_split_words(l) for l in filtered_lines]
-        joined = "\n".join(cleaned_lines)
-        joined = self.dehyphenate(joined)
-
-        paragraphs = self.reconstruct_paragraphs(joined.split("\n"))
+        paragraphs = self.reconstruct_paragraphs(
+            filtered_lines,
+            trust_paragraph_breaks=trust_paragraph_breaks,
+            preserve_chapter_numbers=keep_nums,
+        )
         return "\n\n".join(paragraphs)
 
     def extract_page_footnotes(self, raw_text: str) -> Tuple[str, List[str]]:
         """
         Detects footnotes located at the bottom of a page, strips them from the body text lines,
         cleans them linguistically, and returns (body_text_without_footnotes, cleaned_footnotes).
-        This prevents bottom-of-page footnotes from breaking hyphenated words or disrupting cross-page paragraphs.
         """
         if not raw_text:
             return "", []
@@ -914,7 +1068,6 @@ class TextCleaner:
         )
 
         footnote_start_idx = -1
-        # In books, footnotes appear near the bottom (among the last 14 lines)
         start_search = max(0, len(lines) - 14)
         for idx in range(start_search, len(lines)):
             l_str = lines[idx].strip()
@@ -943,7 +1096,6 @@ class TextCleaner:
                 if current_fn:
                     clean_fn.append(" ".join(current_fn))
                     current_fn = []
-                # Clean leading brackets/bullet symbols: e.g. '( • ) ', '< • > '
                 s_clean = re.sub(r"^(?:[\(\<\[][\s•\*~·\d\w\?O]{1,5}[\)\>\]]|,?\s*\.{2,}\s*>)\s*", "", s)
                 current_fn.append(s_clean)
             else:
@@ -952,15 +1104,14 @@ class TextCleaner:
         if current_fn:
             clean_fn.append(" ".join(current_fn))
 
-        # Apply unicode normalization and OCR cleanups on footnotes
         processed_fn = []
         for fn in clean_fn:
             fn_clean = self.normalize_unicode(fn)
+            fn_clean = self.dehyphenate(fn_clean)
             fn_clean = self.clean_ocr_errors(fn_clean)
             fn_clean = self.heal_split_words(fn_clean)
-            fn_clean = re.sub(r"\s+", " ", fn_clean).strip()
+            fn_clean = _RE_MULTI_SPACE.sub(" ", fn_clean).strip()
             if fn_clean:
                 processed_fn.append(fn_clean)
 
         return "\n".join(body_lines), processed_fn
-

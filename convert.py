@@ -37,7 +37,10 @@ def process_single_pdf(pdf_path: str, args) -> bool:
         ai_repair=args.ai_repair,
         ai_backend=args.ai_backend,
         ai_model=args.ai_model,
-        ai_api_base=args.ai_api_base
+        ai_api_base=args.ai_api_base,
+        ocr_dpi=args.dpi,
+        ocr_lang=args.lang,
+        ocr_workers=args.workers,
     )
 
     with Progress(
@@ -96,8 +99,11 @@ def main():
     parser.add_argument("input", nargs="?", help="Dönüştürülecek PDF dosyası veya klasör yolu")
     parser.add_argument("--batch", "-b", help="Klasördeki tüm PDF'leri toplu dönüştür", default=None)
     parser.add_argument("--output", "-o", help="Çıktı klasörü (Varsayılan: PDF ile aynı dizin)", default=None)
-    parser.add_argument("--ocr", choices=["auto", "force", "none"], default="force", help="OCR Modu (auto: yalnızca gerektiğinde, force: tüm sayfalara en yüksek kalite, none: sadece vektörel)")
+    parser.add_argument("--ocr", choices=["auto", "force", "none"], default="auto", help="OCR Modu (auto: akıllı tespit, force: tüm sayfalar, none: sadece vektörel)")
     parser.add_argument("--ocr-engine", choices=["auto", "tesseract", "easyocr"], default="tesseract", help="OCR Motoru (auto: Tesseract 5 öncelikli, tesseract: Tesseract 5 LSTM, easyocr: EasyOCR GPU)")
+    parser.add_argument("--dpi", type=int, default=250, help="OCR tarama çözünürlüğü (Varsayılan: 250)")
+    parser.add_argument("--lang", default="tur", help="Tesseract OCR dili (Varsayılan: tur, çift dil için tur+eng)")
+    parser.add_argument("--workers", type=int, default=None, help="Paralel OCR iş parçacığı sayısı (Varsayılan: otomatik)")
     parser.add_argument("--gpu", action="store_true", default=None, help="GPU ivmelendirmeyi zorla aç")
     parser.add_argument("--no-gpu", dest="gpu", action="store_false", help="GPU kullanma, CPU ile çalıştır")
     parser.add_argument("--title", "-t", help="Kitap başlığını manuel belirle", default=None)

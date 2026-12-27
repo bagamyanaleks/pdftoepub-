@@ -4,6 +4,7 @@ let selectedFile = null;
 let selectedWorkspaceFile = null;
 let activeJobId = null;
 let pollInterval = null;
+let systemStatusCache = null;
 
 document.addEventListener('DOMContentLoaded', () => {
     initDropzone();
@@ -16,29 +17,82 @@ async function loadSystemStatus() {
     try {
         const res = await fetch('/api/system-status');
         const data = await res.json();
-        
+        systemStatusCache = data;
+
         // Tesseract Badge
         const tessBadge = document.getElementById('tess-badge');
         const tessLabel = document.getElementById('tess-label');
         if (data.tesseract_available) {
-            tessLabel.textContent = 'Tesseract 5 (LSTM Hazır)';
+            const w = data.ocr_workers || 4;
+            tessLabel.textContent = `Tesseract 5 (${w} Paralel Çekirdek)`;
         } else {
             tessBadge.style.opacity = '0.5';
             tessLabel.textContent = 'Tesseract Yok (EasyOCR Aktif)';
         }
 
-        // GPU Badge
+        // GPU / CPU Badge
         const gpuLabel = document.getElementById('gpu-label');
+        const procNote = document.getElementById('processing-note');
         if (data.cuda_available) {
             gpuLabel.textContent = `${data.device_name} (CUDA Aktif)`;
+            if (procNote) {
+                procNote.textContent = `${data.device_name} + ${data.ocr_workers || 4} paralel çekirdek ile %100 yerel olarak işleniyor.`;
+            }
         } else {
             const gpuBadge = document.getElementById('gpu-badge');
             gpuBadge.className = 'badge';
             gpuBadge.style.color = '#9ca3af';
-            gpuLabel.textContent = 'CPU Modu';
+            const cpus = data.cpu_count || 4;
+            gpuLabel.textContent = `CPU Modu (${cpus} Çekirdek)`;
+            if (procNote) {
+                procNote.textContent = `Çok çekirdekli CPU (${data.ocr_workers || 4} paralel OCR iş parçacığı) ile %100 yerel olarak işleniyor.`;
+            }
+        }
+
+        // Populate Ollama models if local Ollama server is running
+        const backendSel = document.getElementById('ai-backend');
+        if (backendSel && data.ollama_available && data.ollama_models && data.ollama_models.length > 0) {
+            const opt = backendSel.querySelector('option[value="ollama"]');
+            if (opt) {
+                opt.textContent = `Yerel Ollama (Aktif — ${data.ollama_models.length} Model)`;
+            }
         }
     } catch (e) {
         console.error('System status error:', e);
+    }
+}
+
+function toggleAiBackend() {
+    const backendSel = document.getElementById('ai-backend');
+    const modelSel = document.getElementById('ai-model');
+    if (!backendSel || !modelSel) return;
+
+    if (backendSel.value === 'ollama') {
+        const models = (systemStatusCache && systemStatusCache.ollama_models && systemStatusCache.ollama_models.length > 0)
+            ? systemStatusCache.ollama_models
+            : ['qwen2.5:1.5b', 'qwen2.5:3b', 'qwen2.5:0.5b'];
+        modelSel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)} (Ollama)</option>`).join('');
+    } else {
+        modelSel.innerHTML = `
+            <option value="Qwen/Qwen2.5-1.5B-Instruct" selected>Qwen 2.5 (1.5B) - Yüksek Kalite & Akıcı Türkçe</option>
+            <option value="Qwen/Qwen2.5-0.5B-Instruct">Qwen 2.5 (0.5B) - Hızlı & Hafif</option>
+        `;
+    }
+}
+
+// Smartly parse "Author - Title.pdf" without stuffing raw filename into title
+function autoFillTitleAuthor(filename) {
+    const titleInput = document.getElementById('book-title');
+    const authorInput = document.getElementById('book-author');
+    const base = filename
+        .replace(/\.pdf$/i, '')
+        .replace(/\s*\((?:z-library|1lib|z-lib)[^)]*\)/gi, '')
+        .trim();
+
+    if (base.includes(' - ')) {
+        const parts = base.split(' - ');
+        if (!authorInput.value) authorInput.value = parts[0].trim();
+        if (!titleInput.value) titleInput.value = parts.slice(1).join(' - ').trim();
     }
 }
 
@@ -47,10 +101,10 @@ async function loadWorkspacePdfs() {
     try {
         const res = await fetch('/api/workspace-pdfs');
         const data = await res.json();
-        
+
         const listEl = document.getElementById('workspace-list');
         const countEl = document.getElementById('workspace-count');
-        
+
         countEl.textContent = data.pdfs.length;
 
         if (data.pdfs.length === 0) {
@@ -59,7 +113,7 @@ async function loadWorkspacePdfs() {
         }
 
         listEl.innerHTML = '';
-        data.pdfs.forEach((pdf, idx) => {
+        data.pdfs.forEach((pdf) => {
             const item = document.createElement('div');
             item.className = 'book-item';
             item.innerHTML = `
@@ -83,13 +137,9 @@ function selectWorkspaceBook(filename, element) {
     selectedWorkspaceFile = filename;
     document.querySelectorAll('.book-item').forEach(el => el.classList.remove('selected'));
     element.classList.add('selected');
-    
-    // Auto-fill title if empty
-    const titleInput = document.getElementById('book-title');
-    if (!titleInput.value) {
-        const cleanName = filename.replace(/\.pdf$/i, '');
-        titleInput.value = cleanName;
-    }
+    document.getElementById('book-title').value = '';
+    document.getElementById('book-author').value = '';
+    autoFillTitleAuthor(filename);
 }
 
 // Tab Switching
@@ -118,7 +168,7 @@ function initDropzone() {
         }
     };
 
-    fileInput.onchange = (e) => {
+    fileInput.onchange = () => {
         if (fileInput.files.length > 0) {
             handleFileSelect(fileInput.files[0]);
         }
@@ -155,10 +205,9 @@ function handleFileSelect(file) {
     document.getElementById('selected-file-name').textContent = file.name;
     document.getElementById('selected-file-size').textContent = `(${(file.size / (1024 * 1024)).toFixed(2)} MB)`;
 
-    const titleInput = document.getElementById('book-title');
-    if (!titleInput.value) {
-        titleInput.value = file.name.replace(/\.pdf$/i, '');
-    }
+    document.getElementById('book-title').value = '';
+    document.getElementById('book-author').value = '';
+    autoFillTitleAuthor(file.name);
 }
 
 function clearSelectedFile(e) {
@@ -167,6 +216,8 @@ function clearSelectedFile(e) {
     document.getElementById('file-input').value = '';
     document.getElementById('selected-file-banner').style.display = 'none';
     document.querySelector('.dropzone-content').style.display = 'block';
+    document.getElementById('book-title').value = '';
+    document.getElementById('book-author').value = '';
 }
 
 function toggleAiOptions() {
@@ -181,9 +232,12 @@ function toggleAiOptions() {
 async function startConversion() {
     const ocrEngine = document.getElementById('ocr-engine').value;
     const ocrMode = document.getElementById('ocr-mode').value;
+    const ocrDpi = parseInt(document.getElementById('ocr-dpi')?.value || '250', 10);
+    const ocrLang = document.getElementById('ocr-lang')?.value || 'tur';
     const title = document.getElementById('book-title').value.trim() || null;
     const author = document.getElementById('book-author').value.trim() || null;
     const aiRepair = document.getElementById('ai-repair') ? document.getElementById('ai-repair').checked : false;
+    const aiBackend = document.getElementById('ai-backend') ? document.getElementById('ai-backend').value : 'transformers';
     const aiModel = document.getElementById('ai-model') ? document.getElementById('ai-model').value : 'Qwen/Qwen2.5-1.5B-Instruct';
 
     let response;
@@ -198,8 +252,10 @@ async function startConversion() {
         formData.append('file', selectedFile);
         formData.append('ocr_engine', ocrEngine);
         formData.append('ocr_mode', ocrMode);
+        formData.append('ocr_dpi', String(ocrDpi));
+        formData.append('ocr_lang', ocrLang);
         formData.append('ai_repair', aiRepair ? 'true' : 'false');
-        formData.append('ai_backend', 'transformers');
+        formData.append('ai_backend', aiBackend);
         formData.append('ai_model', aiModel);
         if (title) formData.append('title', title);
         if (author) formData.append('author', author);
@@ -225,10 +281,12 @@ async function startConversion() {
                 filename: selectedWorkspaceFile,
                 ocr_engine: ocrEngine,
                 ocr_mode: ocrMode,
+                ocr_dpi: ocrDpi,
+                ocr_lang: ocrLang,
                 title: title,
                 author: author,
                 ai_repair: aiRepair,
-                ai_backend: 'transformers',
+                ai_backend: aiBackend,
                 ai_model: aiModel
             })
         });
@@ -269,7 +327,7 @@ function startPollingJob(jobId) {
         } catch (e) {
             console.error('Polling error:', e);
         }
-    }, 1500);
+    }, 1000);
 }
 
 function updateProgressUI(job) {
@@ -278,10 +336,9 @@ function updateProgressUI(job) {
     document.getElementById('progress-percent').textContent = `${percent}%`;
     document.getElementById('progress-status').textContent = job.message || 'İşleniyor...';
 
-    // Update Steps
-    updateStep('step-1', percent >= 15, percent < 20 && percent >= 5);
-    updateStep('step-2', percent >= 70, percent < 70 && percent >= 20);
-    updateStep('step-3', percent >= 80, percent < 80 && percent >= 70);
+    updateStep('step-1', percent >= 12, percent < 15 && percent >= 5);
+    updateStep('step-2', percent >= 65, percent < 65 && percent >= 15);
+    updateStep('step-3', percent >= 80, percent < 80 && percent >= 65);
     updateStep('step-4', percent >= 100, percent < 100 && percent >= 80);
 }
 
@@ -326,14 +383,12 @@ function showCompletedState(result) {
         }
     }
 
-    // EPUB Download
     const epubBtn = document.getElementById('btn-download-epub');
     epubBtn.href = `/api/download/epub/${activeJobId}`;
 
-    // AZW3 Download
     const azwBtn = document.getElementById('btn-download-azw3');
     const noticeEl = document.getElementById('azw3-notice');
-    
+
     if (result.azw3_path) {
         azwBtn.href = `/api/download/azw3/${activeJobId}`;
         azwBtn.classList.remove('disabled');

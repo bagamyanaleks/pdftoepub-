@@ -4,8 +4,8 @@
 **Geliştirici:** Aleks Bayamyan  
 **GitHub Deposu:** `https://github.com/bagamyanaleks/pdftoepub-.git`  
 **Ana Dal (Branch):** `main`  
-**Son Güncelleme:** 1 Kasım 2026  
-**Son Commit:** `aae74c3` — feat(defaults): set Tesseract 5, force OCR, and Qwen AI as defaults; resolve linter warnings
+**Son Güncelleme:** 27 Aralık 2026  
+**Son Durum:** Paralel 8-çekirdekli Tesseract 5 + TSV geometri, tek geçişli akıllı PDF analizi, şapkalı harf/tire ve Türkçe imla optimizasyonları, bölüm/TOC iyileştirmeleri, venv'siz Windows başlatıcılar ve yerel Ollama/DPI/Dil Web UI kontrolleri.
 
 ---
 
@@ -109,6 +109,14 @@ Bu değişiklikler 4 dosyada senkronize edildi:
 - `pdftoepub/ocr.py`: `import torch # type: ignore` ve `import easyocr # type: ignore` eklendi
 - `web_ui.py`: Kullanılmayan `import sys` silindi
 - Pyrefly check sonucu: **0 error** (2 suppressed)
+
+### [27 Aralık 2026] — Büyük Hız & Doğruluk Optimizasyonu + Venv'siz Taşınabilir Çalışma
+- **Venv'siz Doğrudan Python Başlatıcıları:** `start_studio.bat`, `install_dependencies.bat` ve `install_tesseract.bat` dosyaları `.venv` bağımlılığından çıkarılıp çoklu bilgisayarlarda doğrudan sistem `python` / `py -3` ile çalışacak şekilde güncellendi.
+- **Paralel Çok Çekirdekli OCR + TSV (`ocr.py`):** `ThreadPoolExecutor` + geçici `OMP_THREAD_LIMIT=1`, `250 DPI` gri tonlama, varsayılan `tur` dili ve `image_to_data` (TSV) ile Y-marj üst/alt başlık ayıklama, sayfa altı süs temizliği, X-girinti paragraf tespiti ve güven skoru (`conf`) eklendi (~6.5× hızlanma).
+- **Tek Geçişli Akıllı PDF Analizi (`analyzer.py`):** `page.get_text("dict")` tek geçişe indirildi; Türkçe kesme işaretli özel isim/yabancı kelime yanlış alarmları düzeltildi; tam sayfa tarama + gömülü kirli OCR kitap tespiti eklendi.
+- **Türkçe Temizlik & Tire/İmla Onarımı (`cleaner.py`):** Tüm regex'ler önceden derlendi (`re.compile`); `âîûÂÎÛ` şapkalı harflerde satır/sayfa sonu tire birleştirme, uzun tire (`—`) koruması, kitap geneli tekrarlı üstbilgi öğrenme (`learn_repeated_headers`), `ıı`→`n` ve güvenli Türkçe imla düzeltmeleri eklendi.
+- **Bölüm/TOC, AI Onarım ve Kilit Koruması (`structure.py`, `pipeline.py`, `ai_repair.py`, `builder_epub.py`):** `doc.get_toc()` desteği, geometrik tek haneli bölüm numarası kurtarma, OneDrive dosya kilidi (`WinError 32`) yeniden deneme/yedek isim koruması, önbellekli + token sınırlı + Ollama/CUDA destekli `AIRepairEngine`.
+- **Web UI (`index.html`, `app.js`, `web.py`, `convert.py`):** Varsayılan `Akıllı Otomatik`, `250 DPI`, `Türkçe (tur)`, `Yerel Ollama` motor seçimi ve otomatik `Yazar - Kitap Adı` ayrıştırma eklendi.
 
 ---
 

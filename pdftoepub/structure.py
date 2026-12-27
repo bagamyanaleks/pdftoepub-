@@ -1,10 +1,11 @@
 """
 Chapter and Document Structure Detector for PDF to EPUB/AZW3 conversion.
-Identifies chapters, headers, and builds the Table of Contents (TOC).
+Identifies chapters from native PDF bookmarks, printed TOCs, geometric chapter numbers,
+and heading patterns, then builds a clean Table of Contents (TOC).
 """
 
 import re
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Set
 from dataclasses import dataclass, field
 from .cleaner import turkish_lower
 
@@ -12,21 +13,22 @@ from .cleaner import turkish_lower
 CHAPTER_PATTERNS = [
     # BÖLÜM 1, 1. BÖLÜM, BİRİNCİ BÖLÜM
     r"^(?:(?:bölüm|kısım|fasıl)\s+\d+|(?:bölüm|kısım)\s+[ivxlcdm]+|\d+\.\s*(?:bölüm|kısım)|(?:birinci|ikinci|üçüncü|dördüncü|beşinci|altıncı|yedinci|sekizinci|dokuzuncu|onuncu)\s+(?:bölüm|kısım))$",
-    # Roman numeral on its own line: I, II, III, IV, V...
-    r"^[IVXLCDM]{1,6}$",
     # Common Turkish book structural sections
-    r"^(?:giriş|önsöz|sonsöz|epilog|prolog|ithaf|teşekkür|başlangıç|sonuç|kaynakça|içindekiler)$",
+    r"^(?:giriş|önsöz|ön\s*söz|sonsöz|son\s*söz|epilog|prolog|ithaf|teşekkür|teşekkürler|başlangıç|sonuç|kaynakça|içindekiler|yazar\s+hakkında|ek|notlar)$",
     # Numbered chapter heading like "1. Yolculuk" or "1 - Başlangıç"
-    r"^\d{1,3}\s*[\.\-–—]\s*[A-ZÇĞİÖŞÜa-zçğıöşü\s]{3,40}$",
+    r"^\d{1,3}\s*[\.\-–—]\s*[A-ZÇĞİÖŞÜa-zçğıöşüâîû\s]{3,40}$",
 ]
 
 COMPILED_CHAPTER_REGEX = [re.compile(p, re.IGNORECASE) for p in CHAPTER_PATTERNS]
+# Roman numeral headings must be STRICTLY uppercase (case-insensitive would match 'ic', 'di', 'mi', 'li'!)
+_ROMAN_HEADING_RE = re.compile(r"^[IVXLCDM]{1,6}$")
+_BARE_NUMBER_RE = re.compile(r"^\d{1,3}$")
 
 
 @dataclass
 class DocumentBlock:
     text: str
-    block_type: str = "paragraph"  # "heading", "paragraph", "image", "break"
+    block_type: str = "paragraph"  # "heading", "paragraph", "image", "footnote", "break"
     image_path: Optional[str] = None
     level: int = 1  # heading level (1 for h1, 2 for h2)
 
@@ -41,13 +43,18 @@ class Chapter:
 BOILERPLATE_WORDS = {
     "isbn", "yayın", "yayınları", "yayıncılık", "baskı", "cilt", "basım",
     "matbaa", "sertifika", "tel", "faks", "eserleri", "eserler", "editör",
-    "düzeltmen", "kapak", "tasarımı", "sayfa", "everest", "yayınevi"
+    "düzeltmen", "kapak", "tasarımı", "sayfa", "everest", "yayınevi",
+    "bestseller", "times", "martı", "epsilon", "pegasus", "koridor",
+    "çeviren", "çeviri", "copyright", "tüm hakları", "bandrol", "kitaplar",
+    "www", "http", "com", "net", "org"
 }
 
 
 def clean_chapter_title(title: str) -> str:
     """Cleans up OCR noise, spacing, and publisher price tags in detected chapter headings."""
     t = title.strip()
+    if _BARE_NUMBER_RE.match(t):
+        return f"Bölüm {int(t)}"
     if re.search(r"\b(?:LİRA|LIRA|FIYATI|FİYATI)\b", t, re.IGNORECASE) or re.match(r"^\d+[\s\d]*L[Iİ]RA", t, re.I):
         return "Arka Kapak"
     t = re.sub(r"\bO[ÇÇç][OOUUöü\s]*NC[OOUUöü]\b", "DÖRDÜNCÜ", t, flags=re.I)
@@ -68,11 +75,20 @@ class StructureDetector:
         line: str,
         is_large_font: bool = False,
         book_title: Optional[str] = None,
-        author: Optional[str] = None
+        author: Optional[str] = None,
+        geometric_candidates: Optional[Set[str]] = None,
     ) -> bool:
         """Determines if a given text line represents a legitimate chapter heading."""
         cleaned = line.strip()
-        if not cleaned or len(cleaned) < 2 or len(cleaned) > 60:
+        if not cleaned or len(cleaned) > 60:
+            return False
+
+        # Geometrically confirmed standalone chapter number (e.g. centered '1', '2', '14' in body zone)
+        if geometric_candidates and cleaned in geometric_candidates and _BARE_NUMBER_RE.match(cleaned):
+            num_val = int(cleaned)
+            return 1 <= num_val <= 150
+
+        if len(cleaned) < 2:
             return False
 
         # Headings NEVER start with dialogue dashes or quotes
@@ -87,13 +103,14 @@ class StructureDetector:
         if "=" in cleaned or re.search(r"\bxxx[ivxlcdmı1u]*\s*=", cleaned, re.IGNORECASE):
             return False
 
-        lower = cleaned.lower()
-        lower_compact = re.sub(r"\s+", "", lower)
+        # Reject character/index lists with multiple scattered numbers (e.g. 'GILMO PERLMUTTER 45 BRUNO 9')
+        if len(re.findall(r"\b\d+\b", cleaned)) >= 2:
+            return False
 
-        # Reject if matches author name or book title
         lower_clean = re.sub(r"[^\w\s]", "", turkish_lower(cleaned))
         lower_compact = re.sub(r"\s+", "", lower_clean)
 
+        # Reject if matches author name or book title
         if author:
             auth_clean = re.sub(r"[^\w\s]", "", turkish_lower(author))
             auth_compact = re.sub(r"\s+", "", auth_clean)
@@ -101,36 +118,67 @@ class StructureDetector:
                 return False
 
         if book_title:
-            title_clean = re.sub(r"[^\w\s]", "", turkish_lower(book_title))
-            title_compact = re.sub(r"\s+", "", title_clean)
-            if title_compact and (title_compact in lower_compact or lower_compact in title_compact):
-                return False
+            title_parts = [book_title] + (book_title.split(" - ") if " - " in book_title else [])
+            for tp in title_parts:
+                title_clean = re.sub(r"[^\w\s]", "", turkish_lower(tp))
+                title_compact = re.sub(r"\s+", "", title_clean)
+                if title_compact and (title_compact in lower_compact or lower_compact in title_compact):
+                    return False
 
-            title_words = set(w for w in title_clean.split() if len(w) >= 3)
-            heading_words = set(w for w in lower_clean.split() if len(w) >= 3)
-            if heading_words and heading_words.issubset(title_words):
-                return False
+                title_words = set(w for w in title_clean.split() if len(w) >= 3)
+                heading_words = set(w for w in lower_clean.split() if len(w) >= 3)
+                if heading_words and heading_words.issubset(title_words):
+                    return False
 
-        # Reject publisher boilerplate
-        words = set(re.findall(r"\b\w+\b", lower))
+        # Reject publisher boilerplate / cover blurbs
+        words = set(re.findall(r"\b\w+\b", lower_clean))
         if words & BOILERPLATE_WORDS:
             return False
         for bp in BOILERPLATE_WORDS:
-            if bp in lower_compact:
+            if len(bp) >= 4 and bp in lower_compact:
                 return False
 
-        # Check regex patterns (Bölüm 1, Birinci Kısım, etc.)
+        # Check explicit chapter regex patterns (Bölüm 1, Birinci Kısım, Önsöz, Teşekkür)
         for regex in COMPILED_CHAPTER_REGEX:
             if regex.match(cleaned):
                 return True
 
-        # Pure uppercase titles without terminal punctuation (allowing internal apostrophes like ZÜRİH'TE, SUZAN'IN)
-        no_apos = re.sub(r"(?<=[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])['’](?=[a-zA-ZçğıöşüA-ZÇĞİÖŞÜ])", "", cleaned)
-        if no_apos.isupper() and 3 <= len(cleaned) <= 45:
-            if not re.search(r'[\.!\?,;:\"”]', no_apos) and not cleaned.startswith(('"', "'", "“", "—", "-")):
+        # Strictly uppercase Roman numerals (I, II, III, IV...) when >=2 chars or confirmed as heading
+        if _ROMAN_HEADING_RE.match(cleaned) and (len(cleaned) >= 2 or is_large_font):
+            return True
+
+        # Pure uppercase titles: require meaningful letters & either large font or geometric confirmation
+        # (prevents random ALL-CAPS blurbs or OCR noise like 'N INN' from creating bogus chapters)
+        no_apos = re.sub(r"(?<=[a-zA-ZçğıöşüÇĞİÖŞÜâîûÂÎÛ])['’](?=[a-zA-ZçğıöşüÇĞİÖŞÜâîûÂÎÛ])", "", cleaned)
+        alpha_tokens = re.findall(r"[A-ZÇĞİÖŞÜÂÎÛ]{2,}", no_apos)
+        if (
+            no_apos.isupper()
+            and 4 <= len(cleaned) <= 45
+            and len(alpha_tokens) >= 1
+            and any(len(tok) >= 4 for tok in alpha_tokens)
+            and not re.search(r'[\.!\?,;:\"”\d]', no_apos)
+            and not cleaned.startswith(('"', "'", "“", "—", "-"))
+        ):
+            if is_large_font or (geometric_candidates and cleaned in geometric_candidates):
                 return True
 
         return False
+
+    def extract_pdf_outline(self, doc) -> Dict[int, str]:
+        """Extracts native PDF bookmarks / outline (doc.get_toc()) if present."""
+        toc_map: Dict[int, str] = {}
+        try:
+            raw_toc = doc.get_toc()
+            if not raw_toc:
+                return toc_map
+            for level, title, page_num in raw_toc:
+                if level <= 2 and title and 1 <= page_num <= len(doc):
+                    clean_t = title.strip()
+                    if clean_t and page_num not in toc_map:
+                        toc_map[page_num] = clean_t
+        except Exception:
+            pass
+        return toc_map
 
     def extract_printed_toc(self, doc) -> Dict[int, str]:
         """
@@ -161,7 +209,6 @@ class StructureDetector:
                 line = line.strip()
                 if not line or re.search(r"NDEK.*LER|İÇİNDEKİLER|ICINDEKILER", line, re.IGNORECASE):
                     continue
-                # Match title ... page_number (allowing space in page number like '1 15' -> 115)
                 m = re.search(r"^(.*?)\s*[\.·_\-\s]{3,}\s*(\d[\s\d]*\d|\d+)\s*$", line)
                 if m:
                     part = m.group(1).strip()
@@ -182,7 +229,7 @@ class StructureDetector:
     def build_chapters(self, blocks: List[DocumentBlock], default_title: str = "Bölüm") -> List[Chapter]:
         """
         Groups sequential document blocks into logical chapters.
-        Cleans up empty headings and merges front matter cleanly.
+        Cleans up empty headings, merges orphan front matter, and partitions huge single-chapter dumps cleanly.
         """
         raw_chapters: List[Chapter] = []
         current_chapter: Optional[Chapter] = None
@@ -204,40 +251,34 @@ class StructureDetector:
                     raw_chapters.append(current_chapter)
                 current_chapter.blocks.append(block)
 
-        # Filter out empty chapters (chapters with no paragraphs or images)
         meaningful_chapters: List[Chapter] = []
         for chap in raw_chapters:
             content_blocks = [b for b in chap.blocks if b.block_type in ("paragraph", "image", "footnote")]
             if content_blocks:
                 meaningful_chapters.append(chap)
             elif meaningful_chapters:
-                # Merge orphan heading as sub-element of previous chapter
                 meaningful_chapters[-1].blocks.extend(chap.blocks)
 
-        # If after filtering no chapters remain or only 1 huge chapter
         if not meaningful_chapters:
             return [Chapter(title="Kitap", chapter_id="chapter_001", blocks=blocks)]
 
-        # Re-index chapter IDs
+        # Fallback: if the entire book ended up in 1 giant chapter (> 120 blocks), split into readable chunks
+        if len(meaningful_chapters) == 1 and len(meaningful_chapters[0].blocks) > 120:
+            single = meaningful_chapters[0]
+            chunk_size = 60
+            chunked: List[Chapter] = []
+            for i in range(0, len(single.blocks), chunk_size):
+                num = (i // chunk_size) + 1
+                chunked.append(
+                    Chapter(
+                        title=f"{default_title} {num}",
+                        chapter_id=f"chapter_{num:03d}",
+                        blocks=single.blocks[i:i + chunk_size],
+                    )
+                )
+            return chunked
+
         for idx, chap in enumerate(meaningful_chapters):
             chap.chapter_id = f"chapter_{idx + 1:03d}"
 
         return meaningful_chapters
-
-        # Fallback: if all text was dumped into a single huge chapter with > 100 blocks
-        # and no headings, partition into sensible reading chunks of ~50 paragraphs each
-        if len(chapters) == 1 and len(chapters[0].blocks) > 80:
-            single = chapters[0]
-            chunk_size = 50
-            new_chapters: List[Chapter] = []
-            for i in range(0, len(single.blocks), chunk_size):
-                num = (i // chunk_size) + 1
-                c = Chapter(
-                    title=f"{default_title} {num}",
-                    chapter_id=f"chapter_{num:03d}",
-                    blocks=single.blocks[i:i + chunk_size]
-                )
-                new_chapters.append(c)
-            return new_chapters
-
-        return chapters if chapters else [Chapter(title="İçerik", chapter_id="chapter_001", blocks=blocks)]

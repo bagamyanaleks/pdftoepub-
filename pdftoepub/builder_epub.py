@@ -271,14 +271,43 @@ class EPUBBuilder:
         dest_dir = os.path.dirname(os.path.abspath(output_filepath))
         os.makedirs(dest_dir, exist_ok=True)
 
-        # Write to system temp directory first, then atomically replace to avoid OneDrive sync file locks
+        # Write to system temp directory first, then replace with OneDrive/open-file lock resilience
         import tempfile
         import shutil
+        import time
+
         temp_file = os.path.join(tempfile.gettempdir(), f"epub_build_{uuid.uuid4().hex}.epub")
+        final_path = output_filepath
         try:
             epub.write_epub(temp_file, book, {})
-            # Atomic move / replace
-            shutil.move(temp_file, output_filepath)
+            moved = False
+            for attempt in range(5):
+                try:
+                    if os.path.exists(final_path):
+                        shutil.copy2(temp_file, final_path)
+                        os.remove(temp_file)
+                    else:
+                        shutil.move(temp_file, final_path)
+                    moved = True
+                    break
+                except PermissionError:
+                    time.sleep(0.4 * (attempt + 1))
+
+            if not moved:
+                # Target file is actively locked (e.g. open in an e-reader or OneDrive); save to numbered sibling
+                base, ext = os.path.splitext(output_filepath)
+                for idx in range(2, 50):
+                    candidate = f"{base} ({idx}){ext}"
+                    try:
+                        shutil.move(temp_file, candidate)
+                        final_path = candidate
+                        moved = True
+                        print(f"[EPUBBuilder] Hedef dosya kilitli olduğu için yeni dosya oluşturuldu: {final_path}")
+                        break
+                    except PermissionError:
+                        continue
+            if not moved:
+                raise PermissionError(f"EPUB dosyası yazılamadı (dosya kilitli): {output_filepath}")
         finally:
             if os.path.exists(temp_file):
                 try:
@@ -286,4 +315,4 @@ class EPUBBuilder:
                 except Exception:
                     pass
 
-        return output_filepath
+        return final_path

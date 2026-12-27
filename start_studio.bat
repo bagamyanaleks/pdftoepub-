@@ -10,29 +10,30 @@ echo ============================================================
 echo.
 
 set "PY_CMD="
-if exist "%~dp0.venv\Scripts\python.exe" (
-    set "PY_CMD=%~dp0.venv\Scripts\python.exe"
+python -c "import sys" >nul 2>nul
+if %errorlevel% equ 0 (
+    set "PY_CMD=python"
 ) else (
-    where python >nul 2>nul
+    py -3 -c "import sys" >nul 2>nul
     if %errorlevel% equ 0 (
-        set "PY_CMD=python"
+        set "PY_CMD=py -3"
     )
 )
 
 if "%PY_CMD%"=="" (
-    echo [HATA] Python veya .venv ortami bulunamadi!
-    echo Lutfen Python 3.10 veya 3.11 kurun veya 'install_dependencies.bat' dosyasini calistirin.
+    echo [HATA] Python bulunamadi!
+    echo Lutfen Python kurun ^(kurulumda "Add Python to PATH" secenegini isaretleyin^).
     echo.
     pause
     exit /b 1
 )
 
-"%PY_CMD%" -c "import uvicorn, fastapi, fitz" >nul 2>nul
+%PY_CMD% -c "import uvicorn, fastapi, fitz" >nul 2>nul
 if %errorlevel% neq 0 (
     echo [!] Bazi Python kutuphaneleri eksik gorunuyor.
     echo [+] Gerekli paketler yukleniyor...
     echo.
-    "%PY_CMD%" -m pip install -r requirements.txt
+    %PY_CMD% -m pip install -r requirements.txt
     if %errorlevel% neq 0 (
         echo.
         echo [HATA] Kutuphaneler yuklenemedi.
@@ -44,7 +45,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [+] Web Studio baslatiliyor...
-"%PY_CMD%" web_ui.py
+%PY_CMD% web_ui.py
 if %errorlevel% neq 0 (
     echo.
     echo [!] Web Studio durduruldu veya bir hata olustu.
